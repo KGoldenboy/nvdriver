@@ -508,6 +508,7 @@ def run_gate(cu, args) -> dict:
             if len(ptrs) % 2 == 1:
                 idx_pairs.append((len(ptrs) - 3, len(ptrs) - 1))
         d2d_pairs = [(ptrs[src_idx], ptrs[dst_idx]) for src_idx, dst_idx in idx_pairs]
+        d2d_src_indices = sorted({src_idx for src_idx, _ in idx_pairs})
         d2d_dst_indices = sorted({dst_idx for _, dst_idx in idx_pairs})
         fixed_d2d_pattern = next((p for p in patterns if p != "addr_xor"), None)
 
@@ -626,6 +627,38 @@ def run_gate(cu, args) -> dict:
                                 bit_flips_detected += 1
                                 if first_mismatch is None:
                                     first_mismatch = mismatch
+                        for src_idx in d2d_src_indices:
+                            if chunk_specific:
+                                if addr_xor_state is None:
+                                    fill_pattern(tx_buf, pattern, src_idx, pass_index)
+                                else:
+                                    _retarget_addr_xor(
+                                        tx_buf,
+                                        addr_xor_state[0],
+                                        addr_xor_state[1],
+                                        src_idx,
+                                        pass_index,
+                                    )
+                                addr_xor_state = (src_idx, pass_index)
+                            started = time.perf_counter()
+                            _check_rc(
+                                cu.cuMemcpyDtoH_v2(rx_addr, ptrs[src_idx], chunk_bytes),
+                                "cuMemcpyDtoH_v2",
+                            )
+                            _check_rc(cu.cuCtxSynchronize(), "cuCtxSynchronize")
+                            d2h_seconds += time.perf_counter() - started
+                            d2h_bytes += chunk_bytes
+                            mismatch = verify_pattern(
+                                memoryview(rx_buf),
+                                memoryview(tx_buf),
+                                src_idx,
+                                pass_index,
+                                pattern,
+                            )
+                            if mismatch is not None:
+                                bit_flips_detected += 1
+                                if first_mismatch is None:
+                                    first_mismatch = mismatch
         body_ok = True
     finally:
         cleanup_errors: list[str] = []
@@ -730,6 +763,11 @@ def _load_cuda() -> ctypes.CDLL:
     return cu
 
 
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise GateError(message)
+
+
 def self_test() -> None:
     small_size = 131072 + 8
     for pattern in SUPPORTED_PATTERNS:
@@ -737,16 +775,22 @@ def self_test() -> None:
         second = bytearray(small_size)
         fill_pattern(first, pattern, 3, 2)
         fill_pattern(second, pattern, 3, 2)
-        assert first == second
-        assert verify_pattern(memoryview(first), memoryview(second), 3, 2, pattern) is None
+        _require(first == second, f"{pattern}: deterministic fill mismatch")
+        _require(
+            verify_pattern(memoryview(first), memoryview(second), 3, 2, pattern) is None,
+            f"{pattern}: verify_pattern reported unexpected mismatch",
+        )
         flip_at = small_size - 3
         second[flip_at] ^= 0x01
         mismatch = verify_pattern(memoryview(first), memoryview(second), 3, 2, pattern)
-        assert mismatch is not None
-        assert mismatch["chunk"] == 3 and mismatch["pass"] == 2
-        assert mismatch["pattern"] == pattern
-        assert mismatch["byte_offset"] == flip_at
-        assert mismatch["xor_hex"] == "0x01"
+        _require(mismatch is not None, f"{pattern}: verify_pattern missed injected bit flip")
+        _require(
+            mismatch["chunk"] == 3 and mismatch["pass"] == 2,
+            f"{pattern}: unexpected mismatch coordinates {mismatch}",
+        )
+        _require(mismatch["pattern"] == pattern, f"{pattern}: wrong pattern tag")
+        _require(mismatch["byte_offset"] == flip_at, f"{pattern}: wrong byte_offset")
+        _require(mismatch["xor_hex"] == "0x01", f"{pattern}: wrong xor_hex")
 
     alt_chunk = bytearray(small_size)
     alt_pass = bytearray(small_size)
@@ -754,26 +798,29 @@ def self_test() -> None:
     fill_pattern(base, "addr_xor", 1, 1)
     fill_pattern(alt_chunk, "addr_xor", 2, 1)
     fill_pattern(alt_pass, "addr_xor", 1, 2)
-    assert base != alt_chunk and base != alt_pass
+    _require(base != alt_chunk and base != alt_pass, "addr_xor seed sensitivity failed")
 
     retargeted = bytearray(base)
     _retarget_addr_xor(retargeted, 1, 1, 2, 1)
-    assert retargeted == alt_chunk
+    _require(retargeted == alt_chunk, "_retarget_addr_xor chunk update mismatch")
     _retarget_addr_xor(retargeted, 2, 1, 1, 2)
-    assert retargeted == alt_pass
+    _require(retargeted == alt_pass, "_retarget_addr_xor pass update mismatch")
 
     big = bytearray(256 * 1024 * 1024)
     started = time.perf_counter()
     fill_pattern(big, "addr_xor", 0, 0)
     elapsed = time.perf_counter() - started
-    assert elapsed < 5.0, f"addr_xor 256 MiB took {elapsed:.3f}s"
-    assert verify_pattern(memoryview(big), memoryview(big), 0, 0, "addr_xor") is None
+    _require(elapsed < 5.0, f"addr_xor 256 MiB took {elapsed:.3f}s")
+    _require(
+        verify_pattern(memoryview(big), memoryview(big), 0, 0, "addr_xor") is None,
+        "addr_xor 256 MiB self-verification failed",
+    )
     try:
         fill_pattern(bytearray(8), "nope", 0, 0)
     except ValueError:
         pass
     else:
-        raise AssertionError("unsupported pattern accepted")
+        raise GateError("unsupported pattern accepted")
     print(f"self-test: OK (addr_xor 256 MiB filled in {elapsed:.3f}s)")
 
 

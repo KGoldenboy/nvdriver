@@ -596,6 +596,37 @@ class GateTests(unittest.TestCase):
         self.assertEqual(cu2.free_calls, 2)
         self.assertEqual(cu2.host_free_calls, 2)
 
+    def test_run_gate_detects_source_corruption_during_d2d(self):
+        class CorruptSourceD2DCuda(FakeCuda):
+            def __init__(self):
+                super().__init__()
+                self.flipped = False
+
+            def cuMemcpyDtoD_v2(self, dst, src, nbytes):
+                super().cuMemcpyDtoD_v2(dst, src, nbytes)
+                if not self.flipped:
+                    self.mem[src][0] ^= 0x04
+                    self.flipped = True
+                return 0
+
+        for patterns in ("zero", "addr_xor"):
+            with tempfile.TemporaryDirectory() as tmp:
+                summary = gate.run_gate(
+                    CorruptSourceD2DCuda(),
+                    self._args(
+                        tmp,
+                        size_mib=2,
+                        chunk_mib=1,
+                        passes=1,
+                        patterns=patterns,
+                        d2d_iters=1,
+                    ),
+                )
+            self.assertIs(summary["passed"], False)
+            self.assertEqual(summary["bit_flips_detected"], 1)
+            self.assertEqual(summary["first_mismatch"]["chunk"], 0)
+            self.assertEqual(summary["first_mismatch"]["xor_hex"], "0x04")
+
     def test_cli_exit_codes_and_json(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "out.json"
