@@ -1050,14 +1050,39 @@ pub const fn pwr_limits_for_arch(arch: [u32; 3]) -> PwrLimits {
     }
 }
 
-/// Returns the power policy envelope for `[arch, imp, rev]`, honoring board power
-/// policy bounds and a VBIOS-rated cap when present.
-pub const fn pwr_limits_for_gpu(arch: [u32; 3], pci_id: u32, vbios_rated_mw: u32) -> PwrLimits {
+/// Returns the power policy envelope for `[arch, imp, rev]`, honoring the board's
+/// VBIOS `(min, rated, max)` power-policy bounds when published. Missing VBIOS bounds
+/// fall back to the chip-family envelope without lifting the board's VBIOS maximum.
+pub const fn pwr_limits_for_gpu(
+    arch: [u32; 3],
+    pci_id: u32,
+    vbios_min_mw: u32,
+    vbios_rated_mw: u32,
+    vbios_max_mw: u32,
+) -> PwrLimits {
     if is_gv11b_arch(arch) {
         GV11B_PWR_LIMITS
     } else if vbios_rated_mw != 0 {
-        let (min_mw, _rated_ceiling, max_mw) =
+        let (fallback_min_mw, _rated_ceiling, fallback_max_mw) =
             crate::gpu::gp10x_boost3::power_policy_bounds(pci_id);
+        let min_mw = if vbios_min_mw != 0 {
+            if vbios_min_mw < vbios_rated_mw {
+                vbios_min_mw
+            } else {
+                vbios_rated_mw
+            }
+        } else {
+            fallback_min_mw
+        };
+        let max_mw = if vbios_max_mw != 0 {
+            if vbios_max_mw > vbios_rated_mw {
+                vbios_max_mw
+            } else {
+                vbios_rated_mw
+            }
+        } else {
+            fallback_max_mw
+        };
         PwrLimits {
             min_mw,
             default_mw: vbios_rated_mw,
@@ -2056,25 +2081,26 @@ mod tests {
     }
 
     #[test]
-    fn gpu_power_limits_honor_vbios_rated_cap_when_known() {
-        let limits = pwr_limits_for_gpu([0x130, 4, 0xa1], 0x1b80_10de, 180_000);
+    fn gpu_power_limits_honor_vbios_bounds_when_known() {
+        // GTX 1080 FE VBIOS power policy: 90 W / 180 W / 217 W (not the 252 W family ceiling).
+        let limits = pwr_limits_for_gpu([0x130, 4, 0xa1], 0x1b80_10de, 90_000, 180_000, 217_000);
         assert_eq!(
             limits,
             PwrLimits {
                 min_mw: 90_000,
                 default_mw: 180_000,
-                max_mw: 252_000,
+                max_mw: 217_000,
             }
         );
         let mut slot = 0u32;
         let mut req = [0u8; 12];
-        req[4..8].copy_from_slice(&240_000u32.to_le_bytes());
+        req[4..8].copy_from_slice(&210_000u32.to_le_bytes());
         assert_eq!(
             pmgr_pwr_policy_limit_arb_input_set_for_limits(limits, &mut slot, &mut req),
             status::OK
         );
-        assert_eq!(slot, 240_000);
-        req[4..8].copy_from_slice(&260_000u32.to_le_bytes());
+        assert_eq!(slot, 210_000);
+        req[4..8].copy_from_slice(&220_000u32.to_le_bytes());
         assert_eq!(
             pmgr_pwr_policy_limit_arb_input_set_for_limits(limits, &mut slot, &mut req),
             status::INVALID_ARGUMENT
@@ -2091,12 +2117,30 @@ mod tests {
             status::INVALID_ARGUMENT
         );
 
+        // GTX 1070 Ti VBIOS power policy: 90 W / 180 W / 252 W.
+        let ti_limits = pwr_limits_for_gpu([0x130, 4, 0xa1], 0x1b82_10de, 90_000, 180_000, 252_000);
+        assert_eq!(ti_limits.max_mw, 252_000);
+        req[4..8].copy_from_slice(&240_000u32.to_le_bytes());
         assert_eq!(
-            pwr_limits_for_gpu([0x130, 4, 0xa1], 0x1b80_10de, 0),
+            pmgr_pwr_policy_limit_arb_input_set_for_limits(ti_limits, &mut slot, &mut req),
+            status::OK
+        );
+
+        // Missing VBIOS min/max falls back to the family envelope around the rated cap.
+        assert_eq!(
+            pwr_limits_for_gpu([0x130, 4, 0xa1], 0x1b80_10de, 0, 180_000, 0),
+            PwrLimits {
+                min_mw: 90_000,
+                default_mw: 180_000,
+                max_mw: 252_000,
+            }
+        );
+        assert_eq!(
+            pwr_limits_for_gpu([0x130, 4, 0xa1], 0x1b80_10de, 0, 0, 0),
             GV100_PWR_LIMITS
         );
         assert_eq!(
-            pwr_limits_for_gpu([0x150, 0xb, 0xa2], 0x15b0_10de, 180_000),
+            pwr_limits_for_gpu([0x150, 0xb, 0xa2], 0x15b0_10de, 0, 180_000, 0),
             GV11B_PWR_LIMITS
         );
     }

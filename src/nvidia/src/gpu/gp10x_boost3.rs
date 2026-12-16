@@ -318,7 +318,12 @@ pub const MAX_GP10X_TELEMETRY_GPUS: usize = 32;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Gp10xTelemetrySnapshot {
     pub power_mw: u32,
+    /// VBIOS TOTAL_GPU power-policy minimum (mW), or 0 when unpublished.
+    pub power_min_mw: u32,
+    /// VBIOS TOTAL_GPU power-policy rated/default cap (mW).
     pub power_cap_mw: u32,
+    /// VBIOS TOTAL_GPU power-policy maximum (mW), or 0 when unpublished.
+    pub power_max_mw: u32,
     pub volt_uv: u32,
     pub pstate: u8,
     pub boost3_active: bool,
@@ -331,7 +336,9 @@ impl Default for Gp10xTelemetrySnapshot {
     fn default() -> Self {
         Self {
             power_mw: 0,
+            power_min_mw: 0,
             power_cap_mw: 0,
+            power_max_mw: 0,
             volt_uv: 0,
             pstate: u8::MAX,
             boost3_active: false,
@@ -345,7 +352,9 @@ impl Default for Gp10xTelemetrySnapshot {
 struct Gp10xTelemetrySlot {
     gpu_id: AtomicU32,
     power_mw: AtomicU32,
+    power_min_mw: AtomicU32,
     power_cap_mw: AtomicU32,
+    power_max_mw: AtomicU32,
     volt_uv: AtomicU32,
     pstate: AtomicU8,
     boost3_active: AtomicBool,
@@ -359,7 +368,9 @@ impl Gp10xTelemetrySlot {
         Self {
             gpu_id: AtomicU32::new(u32::MAX),
             power_mw: AtomicU32::new(0),
+            power_min_mw: AtomicU32::new(0),
             power_cap_mw: AtomicU32::new(0),
+            power_max_mw: AtomicU32::new(0),
             volt_uv: AtomicU32::new(0),
             pstate: AtomicU8::new(u8::MAX),
             boost3_active: AtomicBool::new(false),
@@ -442,7 +453,9 @@ impl Gp10xTelemetryTable {
         gpu_id: u32,
         volt_uv: u32,
         power_mw: u32,
+        power_min_mw: u32,
         power_cap_mw: u32,
+        power_max_mw: u32,
     ) -> bool {
         let Some(slot) = self.find_or_claim(gpu_id) else {
             return false;
@@ -450,7 +463,9 @@ impl Gp10xTelemetryTable {
         slot.power_mw.store(power_mw, Ordering::Relaxed);
         slot.volt_uv.store(volt_uv, Ordering::Relaxed);
         if power_cap_mw != 0 {
+            slot.power_min_mw.store(power_min_mw, Ordering::Relaxed);
             slot.power_cap_mw.store(power_cap_mw, Ordering::Relaxed);
+            slot.power_max_mw.store(power_max_mw, Ordering::Relaxed);
             slot.boost3_active.store(true, Ordering::Release);
         }
         true
@@ -470,7 +485,9 @@ impl Gp10xTelemetryTable {
         };
         slot.vid_period.store(0, Ordering::Release);
         slot.power_mw.store(0, Ordering::Relaxed);
+        slot.power_min_mw.store(0, Ordering::Relaxed);
         slot.power_cap_mw.store(0, Ordering::Relaxed);
+        slot.power_max_mw.store(0, Ordering::Relaxed);
         slot.volt_uv.store(0, Ordering::Relaxed);
         slot.pstate.store(u8::MAX, Ordering::Release);
         slot.boost3_active.store(false, Ordering::Release);
@@ -495,7 +512,9 @@ impl Gp10xTelemetryTable {
         };
         Gp10xTelemetrySnapshot {
             power_mw: slot.power_mw.load(Ordering::Relaxed),
+            power_min_mw: slot.power_min_mw.load(Ordering::Relaxed),
             power_cap_mw: slot.power_cap_mw.load(Ordering::Relaxed),
+            power_max_mw: slot.power_max_mw.load(Ordering::Relaxed),
             volt_uv: slot.volt_uv.load(Ordering::Relaxed),
             pstate: slot.pstate.load(Ordering::Acquire),
             boost3_active: slot.boost3_active.load(Ordering::Acquire),
@@ -653,7 +672,9 @@ pub struct Ina3221Config {
 pub struct Boost3VbiosConfig {
     pub factory_delta_khz: i32,
     pub rel_vfe_idx: u8,
+    pub min_power_mw: u32,
     pub rated_power_mw: u32,
+    pub max_power_mw: u32,
     pub thermal_target_c: u32,
     pub ina3221: Ina3221Config,
 }
@@ -752,7 +773,11 @@ fn parse_volt_rail_rel_vfe(rom: &[u8], perf: &[u8]) -> Result<u8, Boost3Refusal>
     Ok(rel_vfe)
 }
 
-fn parse_rated_power_mw(rom: &[u8], perf: &[u8], pci_id: u32) -> Result<u32, Boost3Refusal> {
+fn parse_power_policy_mw(
+    rom: &[u8],
+    perf: &[u8],
+    pci_id: u32,
+) -> Result<(u32, u32, u32), Boost3Refusal> {
     let (min_floor_mw, rated_ceiling_mw, max_ceiling_mw) = power_policy_bounds(pci_id);
     let ptr = read_u32(perf, BIT_P_POWER_POLICY_PTR)
         .filter(|&p| p != 0)
@@ -780,7 +805,7 @@ fn parse_rated_power_mw(rom: &[u8], perf: &[u8], pci_id: u32) -> Result<u32, Boo
             {
                 return Err(Boost3Refusal::PowerPolicyTable);
             }
-            return Ok(rated_mw.min(rated_ceiling_mw));
+            return Ok((min_mw, rated_mw.min(rated_ceiling_mw), max_mw));
         }
     }
     Err(Boost3Refusal::PowerPolicyTable)
@@ -922,13 +947,16 @@ impl Boost3VbiosConfig {
             .map_err(|_| Boost3Refusal::BitOrPerfToken)?;
         let factory_delta_khz = parse_factory_oc_delta_khz(rom, perf)?;
         let rel_vfe_idx = parse_volt_rail_rel_vfe(rom, perf)?;
-        let rated_power_mw = parse_rated_power_mw(rom, perf, pci_id)?;
+        let (min_power_mw, rated_power_mw, max_power_mw) =
+            parse_power_policy_mw(rom, perf, pci_id)?;
         let thermal_target_c = parse_thermal_target_c(rom, perf)?;
         let ina3221 = parse_ina3221_vbios(rom, perf)?;
         Ok(Self {
             factory_delta_khz,
             rel_vfe_idx,
+            min_power_mw,
             rated_power_mw,
+            max_power_mw,
             thermal_target_c,
             ina3221,
         })
@@ -1627,6 +1655,9 @@ impl Boost3Governor {
         let cap = cap_idx.min(ladder_len - 1);
         let cur = self.current_idx.min(ladder_len - 1);
         let step_down_floor = floor.min(cur);
+        // A lowered power cap (sub-rated floor) must never pre-boost above rated_idx,
+        // including the first tick before measured board power reaches the cap.
+        let cap = if floor < rated { cap.min(rated) } else { cap };
 
         // Emergency power overshoot (> +25 W above cap): drop straight to `rated` when boosted,
         // or shed sub-rated rungs aggressively when already enforcing a lowered power cap.
@@ -1778,12 +1809,16 @@ mod tests {
         let mut rom = make_synthetic_gp102_rom(0, 180_000, 83, 5);
         set_power_policy(&mut rom, 90_000, 180_000, 252_000);
         let cfg = Boost3VbiosConfig::from_rom(&rom, 0x1340_00a1, PCI_ID_GTX_1070_TI).unwrap();
+        assert_eq!(cfg.min_power_mw, 90_000);
         assert_eq!(cfg.rated_power_mw, 180_000);
+        assert_eq!(cfg.max_power_mw, 252_000);
         assert_eq!(cfg.thermal_target_c, 83);
-        // GTX 1080 FE shares the 180 W class (90 W / 180 W / 216 W).
-        set_power_policy(&mut rom, 90_000, 180_000, 216_000);
+        // GTX 1080 FE VBIOS reports its own 217 W maximum (90 W / 180 W / 217 W).
+        set_power_policy(&mut rom, 90_000, 180_000, 217_000);
         let cfg_1080 = Boost3VbiosConfig::from_rom(&rom, 0x1340_00a1, PCI_ID_GTX_1080).unwrap();
+        assert_eq!(cfg_1080.min_power_mw, 90_000);
         assert_eq!(cfg_1080.rated_power_mw, 180_000);
+        assert_eq!(cfg_1080.max_power_mw, 217_000);
         // The GP102 gate keeps its own 125 W floor.
         assert_eq!(
             Boost3VbiosConfig::from_rom(&rom, 0x1320_00a1, PCI_ID_GTX_1080_TI),
@@ -1817,7 +1852,9 @@ mod tests {
         rom[pp + 10..pp + 14].copy_from_slice(&217_000u32.to_le_bytes());
 
         let cfg = Boost3VbiosConfig::from_rom(&rom, 0x1340_00a1, PCI_ID_GTX_1080).unwrap();
+        assert_eq!(cfg.min_power_mw, 90_000);
         assert_eq!(cfg.rated_power_mw, 180_000);
+        assert_eq!(cfg.max_power_mw, 217_000);
 
         rom[0x0500 + 1] = 36;
         assert_eq!(
@@ -2438,7 +2475,9 @@ mod tests {
         let cfg = Boost3VbiosConfig::from_rom(&rom, 0x1320_00a1, PCI_ID_GTX_1080_TI).unwrap();
         assert_eq!(cfg.factory_delta_khz, 152_000);
         assert_eq!(cfg.rel_vfe_idx, 0);
+        assert_eq!(cfg.min_power_mw, 125_000);
         assert_eq!(cfg.rated_power_mw, 250_000);
+        assert_eq!(cfg.max_power_mw, 300_000);
         assert_eq!(cfg.thermal_target_c, 84);
         assert_eq!(
             cfg.ina3221,
@@ -2820,8 +2859,8 @@ mod tests {
 
         assert!(table.publish_vid_calibration(gpu0, 113, 450_000, 625_000));
         assert!(table.publish_vid_calibration(gpu1, 120, 500_000, 700_000));
-        assert!(table.publish_power_volt(gpu0, 1_062_500, 248_000, 250_000));
-        assert!(table.publish_power_volt(gpu1, 843_750, 95_000, 0));
+        assert!(table.publish_power_volt(gpu0, 1_062_500, 248_000, 125_000, 250_000, 300_000));
+        assert!(table.publish_power_volt(gpu1, 843_750, 95_000, 0, 0, 0));
 
         let s0 = table.snapshot(gpu0);
         let s1 = table.snapshot(gpu1);
@@ -2829,7 +2868,9 @@ mod tests {
             s0,
             Gp10xTelemetrySnapshot {
                 power_mw: 248_000,
+                power_min_mw: 125_000,
                 power_cap_mw: 250_000,
+                power_max_mw: 300_000,
                 volt_uv: 1_062_500,
                 pstate: u8::MAX,
                 boost3_active: true,
@@ -2842,7 +2883,9 @@ mod tests {
             s1,
             Gp10xTelemetrySnapshot {
                 power_mw: 95_000,
+                power_min_mw: 0,
                 power_cap_mw: 0,
+                power_max_mw: 0,
                 volt_uv: 843_750,
                 pstate: u8::MAX,
                 boost3_active: false,
@@ -2858,7 +2901,7 @@ mod tests {
         assert_eq!(table.snapshot(gpu1), s1);
 
         // Updating gpu0 again after clear reuses its slot without disturbing gpu1.
-        assert!(table.publish_power_volt(gpu0, 900_000, 120_000, 250_000));
+        assert!(table.publish_power_volt(gpu0, 900_000, 120_000, 125_000, 250_000, 300_000));
         assert_eq!(table.snapshot(gpu0).power_mw, 120_000);
         assert_eq!(table.snapshot(gpu1), s1);
         assert_eq!(table.snapshot(u32::MAX), Gp10xTelemetrySnapshot::default());
@@ -3032,10 +3075,12 @@ mod tests {
         assert_eq!(tbl.snapshot(42).power_cap_mw, 0);
         assert_eq!(tbl.snapshot(42).pstate, u8::MAX);
 
-        assert!(tbl.publish_power_volt(42, 1_050_000, 75_000, 180_000));
+        assert!(tbl.publish_power_volt(42, 1_050_000, 75_000, 90_000, 180_000, 217_000));
         assert!(tbl.publish_pstate(42, 8));
         let s1 = tbl.snapshot(42);
+        assert_eq!(s1.power_min_mw, 90_000);
         assert_eq!(s1.power_cap_mw, 180_000);
+        assert_eq!(s1.power_max_mw, 217_000);
         assert_eq!(s1.power_mw, 75_000);
         assert_eq!(s1.volt_uv, 1_050_000);
         assert_eq!(s1.pstate, 8);
@@ -3046,7 +3091,9 @@ mod tests {
 
         tbl.clear(42);
         let s2 = tbl.snapshot(42);
+        assert_eq!(s2.power_min_mw, 0);
         assert_eq!(s2.power_cap_mw, 0);
+        assert_eq!(s2.power_max_mw, 0);
         assert_eq!(s2.pstate, u8::MAX);
         assert!(!s2.boost3_active);
     }
@@ -3228,6 +3275,62 @@ mod tests {
         );
         assert!(o_fault.fail_closed);
         assert_eq!(o_fault.target_idx, rated_idx);
+    }
+
+    #[test]
+    fn lowered_cap_does_not_pre_boost_above_rated_on_first_tick() {
+        let len = 24usize;
+        let rated_idx = 10usize;
+        let cap_idx = 23usize;
+        let mut gov = Boost3Governor::new();
+        gov.reset_to(rated_idx);
+        for _ in 0..2 {
+            let o = gov.step_checked_with_floor(
+                Some(60),
+                Some(90_000),
+                Boost3FaultKind::None,
+                len,
+                rated_idx,
+                0,
+                cap_idx,
+                130_000,
+                83,
+                false,
+            );
+            assert!(!o.fail_closed);
+            assert_eq!(o.target_idx, rated_idx);
+        }
+        // Once the load exceeds the lowered cap, the governor steps below rated.
+        let o_over = gov.step_checked_with_floor(
+            Some(60),
+            Some(150_000),
+            Boost3FaultKind::None,
+            len,
+            rated_idx,
+            0,
+            cap_idx,
+            130_000,
+            83,
+            false,
+        );
+        assert!(!o_over.fail_closed);
+        assert!(o_over.target_idx < rated_idx);
+
+        // A lifted cap (floor == rated) still allows normal boost above rated.
+        gov.reset_to(rated_idx);
+        let o_boost = gov.step_checked_with_floor(
+            Some(60),
+            Some(100_000),
+            Boost3FaultKind::None,
+            len,
+            rated_idx,
+            rated_idx,
+            cap_idx,
+            180_000,
+            83,
+            false,
+        );
+        assert!(o_boost.target_idx > rated_idx);
     }
 
     #[test]

@@ -2055,7 +2055,9 @@ pub(crate) fn gp10x_publish_power_volt(
     pci: *mut core::ffi::c_void,
     volt_uv: u32,
     power_mw: u32,
-    vbios_cap_mw: u32,
+    vbios_min_mw: u32,
+    vbios_rated_mw: u32,
+    vbios_max_mw: u32,
     hwmon_cap_mw: u32,
     gpc_mhz: Option<u32>,
 ) {
@@ -2079,7 +2081,14 @@ pub(crate) fn gp10x_publish_power_volt(
         if !pci.is_null() {
             let gpu_id = nv_rs_pci_gpu_id(pci);
             if gpu_id != u32::MAX {
-                GP10X_TELEMETRY.publish_power_volt(gpu_id, volt_uv, power_mw, vbios_cap_mw);
+                GP10X_TELEMETRY.publish_power_volt(
+                    gpu_id,
+                    volt_uv,
+                    power_mw,
+                    vbios_min_mw,
+                    vbios_rated_mw,
+                    vbios_max_mw,
+                );
                 if hwmon_cap_mw != 0 {
                     nv_rs_hwmon_set_limits(
                         gpu_id,
@@ -2099,7 +2108,16 @@ pub(crate) fn gp10x_publish_power_volt(
     }
     #[cfg(test)]
     {
-        let _ = (pci, volt_uv, power_mw, vbios_cap_mw, hwmon_cap_mw, gpc_mhz);
+        let _ = (
+            pci,
+            volt_uv,
+            power_mw,
+            vbios_min_mw,
+            vbios_rated_mw,
+            vbios_max_mw,
+            hwmon_cap_mw,
+            gpc_mhz,
+        );
     }
 }
 
@@ -2148,14 +2166,19 @@ pub(crate) fn gp10x_publish_pstate(pci: *mut core::ffi::c_void, pstate: u8) {
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn sync_gp10x_power_cap(f: &mut nv_rs_core::rmapi::gpu::GpuFacts, cap_mw: u32) {
-    if cap_mw != 0 {
+fn sync_gp10x_power_cap(
+    f: &mut nv_rs_core::rmapi::gpu::GpuFacts,
+    snap: nv_rs_core::gpu::gp10x_boost3::Gp10xTelemetrySnapshot,
+) {
+    if snap.power_cap_mw != 0 {
         let arch_default_mw =
             nv_rs_core::rmapi::nvml_ctrl::pwr_limits_for_arch(f.arch()).default_mw;
         if f.vbios_power_cap_mw == 0 && f.power_limit_mw == arch_default_mw {
-            f.power_limit_mw = cap_mw;
+            f.power_limit_mw = snap.power_cap_mw;
         }
-        f.vbios_power_cap_mw = cap_mw;
+        f.vbios_power_cap_mw = snap.power_cap_mw;
+        f.vbios_power_min_mw = snap.power_min_mw;
+        f.vbios_power_max_mw = snap.power_max_mw;
     }
 }
 
@@ -2174,10 +2197,10 @@ unsafe fn sync_gp10x_power_cap_for_escape(
             0x2080_a618 | 0x2080_a61a | 0x2080_a61d | 0x2080_a61f | 0x2080_e61e
         ) {
             if let Some(gid) = node.escape_target_gpu_id(escape, top, params_slice) {
-                let cap_mw = GP10X_TELEMETRY.snapshot(gid).power_cap_mw;
-                if cap_mw != 0 {
+                let snap = GP10X_TELEMETRY.snapshot(gid);
+                if snap.power_cap_mw != 0 {
                     if let Some(f) = node.gpus.facts_mut(gid) {
-                        sync_gp10x_power_cap(f, cap_mw);
+                        sync_gp10x_power_cap(f, snap);
                     }
                 }
             }
@@ -2299,7 +2322,7 @@ pub(crate) unsafe fn update_live_telemetry(
         }
         let cached = if boost3_scope {
             let snap = GP10X_TELEMETRY.snapshot(gpu_id);
-            sync_gp10x_power_cap(f, snap.power_cap_mw);
+            sync_gp10x_power_cap(f, snap);
             snap
         } else {
             nv_rs_core::gpu::gp10x_boost3::Gp10xTelemetrySnapshot::default()

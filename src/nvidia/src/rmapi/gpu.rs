@@ -2524,7 +2524,9 @@ pub struct GpuFacts {
     pub live_mclk_khz: u32,
     pub live_power_mw: u32,
     pub power_limit_mw: u32,
+    pub vbios_power_min_mw: u32,
     pub vbios_power_cap_mw: u32,
+    pub vbios_power_max_mw: u32,
     pub live_gpu_util_pct: u32,
     pub live_mem_util_pct: u32,
     pub live_volt_uv: u32,
@@ -2781,7 +2783,9 @@ impl GpuFacts {
             live_mclk_khz: default_mclk_khz,
             live_power_mw: 0, // 0 = no live PMGR/INA3221 telemetry yet
             power_limit_mw: default_pwr_mw,
+            vbios_power_min_mw: 0,
             vbios_power_cap_mw: 0,
+            vbios_power_max_mw: 0,
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
             live_volt_uv: 830_000, // 0.83 V VBIOS boot voltage
@@ -7676,7 +7680,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let limits = crate::rmapi::nvml_ctrl::pwr_limits_for_gpu(
                     gpu.arch(),
                     gpu.pci_device_id,
+                    gpu.vbios_power_min_mw,
                     gpu.vbios_power_cap_mw,
+                    gpu.vbios_power_max_mw,
                 );
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_info_for_limits(limits, params)
             }
@@ -7684,7 +7690,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let limits = crate::rmapi::nvml_ctrl::pwr_limits_for_gpu(
                     gpu.arch(),
                     gpu.pci_device_id,
+                    gpu.vbios_power_min_mw,
                     gpu.vbios_power_cap_mw,
+                    gpu.vbios_power_max_mw,
                 );
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_control_for_limits(
                     limits,
@@ -7696,7 +7704,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let limits = crate::rmapi::nvml_ctrl::pwr_limits_for_gpu(
                     gpu.arch(),
                     gpu.pci_device_id,
+                    gpu.vbios_power_min_mw,
                     gpu.vbios_power_cap_mw,
+                    gpu.vbios_power_max_mw,
                 );
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_arb_input_get_for_limits(
                     limits,
@@ -7708,7 +7718,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let limits = crate::rmapi::nvml_ctrl::pwr_limits_for_gpu(
                     gpu.arch(),
                     gpu.pci_device_id,
+                    gpu.vbios_power_min_mw,
                     gpu.vbios_power_cap_mw,
+                    gpu.vbios_power_max_mw,
                 );
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_get_for_limits(
                     limits,
@@ -7720,7 +7732,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 let limits = crate::rmapi::nvml_ctrl::pwr_limits_for_gpu(
                     gpu.arch(),
                     gpu.pci_device_id,
+                    gpu.vbios_power_min_mw,
                     gpu.vbios_power_cap_mw,
+                    gpu.vbios_power_max_mw,
                 );
                 crate::rmapi::nvml_ctrl::pmgr_pwr_policy_limit_arb_input_set_for_limits(
                     limits,
