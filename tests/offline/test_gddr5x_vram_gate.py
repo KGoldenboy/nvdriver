@@ -327,6 +327,29 @@ class HwmonTests(unittest.TestCase):
                 snap = gate._read_hwmon_snapshot("0000:0A:00.0", "auto")
             self.assertEqual(snap, {"temp1_input": 41000})
 
+    def test_ambiguous_name_only_hwmon_does_not_mix_gpus(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hw0 = root / "hwmon0"
+            hw1 = root / "hwmon1"
+            hw0.mkdir()
+            hw1.mkdir()
+            (hw0 / "name").write_text("nvdriver\n", encoding="ascii")
+            (hw0 / "temp1_input").write_text("37000\n", encoding="ascii")
+            (hw1 / "name").write_text("nvdriver\n", encoding="ascii")
+            (hw1 / "power1_average").write_text("65000000\n", encoding="ascii")
+
+            real_path = gate.Path
+
+            def fake_path(value):
+                if str(value) == "/sys/class/hwmon":
+                    return root
+                return real_path(value)
+
+            with mock.patch.object(gate, "Path", side_effect=fake_path):
+                snap = gate._read_hwmon_snapshot("0000:01:00.0", "auto")
+            self.assertEqual(snap, {})
+
 
 class D2DTests(unittest.TestCase):
     def test_measure_d2d_gbps_median_and_p10(self):
@@ -493,6 +516,85 @@ class GateTests(unittest.TestCase):
             gate._check_multi_context(cu, 0)
         self.assertEqual(cu.free_calls, 1)
         self.assertEqual(cu.destroy_calls, 1)
+
+    def test_run_gate_detects_noop_d2d_on_fixed_pattern(self):
+        class NoopD2DCuda(FakeCuda):
+            def cuMemcpyDtoD_v2(self, dst, src, nbytes):
+                self.d2d_calls.append((dst, src, nbytes))
+                return 0
+
+        for patterns in ("zero", "zero,addr_xor"):
+            with tempfile.TemporaryDirectory() as tmp:
+                summary = gate.run_gate(
+                    NoopD2DCuda(),
+                    self._args(tmp, size_mib=2, chunk_mib=1, passes=1, patterns=patterns, d2d_iters=1),
+                )
+            self.assertIs(summary["passed"], False)
+            self.assertGreaterEqual(summary["bit_flips_detected"], 1)
+            self.assertEqual(summary["first_mismatch"]["chunk"], 1)
+
+    def test_run_gate_detects_corrupt_d2d_on_addr_xor_only(self):
+        class CorruptD2DCuda(FakeCuda):
+            def cuMemcpyDtoD_v2(self, dst, src, nbytes):
+                super().cuMemcpyDtoD_v2(dst, src, nbytes)
+                self.mem[dst][0] ^= 0x80
+                return 0
+
+        for size_mib in (2, 3):
+            with tempfile.TemporaryDirectory() as tmp:
+                summary = gate.run_gate(
+                    CorruptD2DCuda(),
+                    self._args(
+                        tmp,
+                        size_mib=size_mib,
+                        chunk_mib=1,
+                        passes=1,
+                        patterns="addr_xor",
+                        d2d_iters=1,
+                    ),
+                )
+            self.assertIs(summary["passed"], False)
+            self.assertEqual(summary["bit_flips_detected"], size_mib - 1)
+            self.assertEqual(summary["first_mismatch"]["xor_hex"], "0x80")
+
+    def test_run_gate_surfaces_cleanup_errors_after_clean_run(self):
+        class CleanBodyFailingCleanupCuda(FakePinnedCuda):
+            def __init__(self):
+                super().__init__()
+                self.free_calls = 0
+                self.host_free_rc = 901
+                self.free_rc = 902
+                self.destroy_rc = 903
+
+            def cuMemFreeHost(self, ptr):
+                super().cuMemFreeHost(ptr)
+                return self.host_free_rc
+
+            def cuMemFree_v2(self, ptr):
+                self.free_calls += 1
+                super().cuMemFree_v2(ptr)
+                return self.free_rc
+
+            def cuCtxDestroy_v2(self, ctx):
+                return self.destroy_rc
+
+        cu = CleanBodyFailingCleanupCuda()
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(gate.GateError, "cuMemFree_v2.*cuMemFreeHost.*cuCtxDestroy_v2"):
+                gate.run_gate(cu, self._args(tmp, size_mib=2, chunk_mib=1, passes=1, patterns="zero", d2d_iters=1))
+        self.assertEqual(cu.free_calls, 2)
+        self.assertEqual(cu.host_free_calls, 2)
+
+        class EarlierErrorFailingCleanupCuda(CleanBodyFailingCleanupCuda):
+            def cuMemcpyDtoH_v2(self, dst_addr, src, nbytes):
+                return 700
+
+        cu2 = EarlierErrorFailingCleanupCuda()
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(gate.GateError, "cuMemcpyDtoH_v2"):
+                gate.run_gate(cu2, self._args(tmp, size_mib=2, chunk_mib=1, passes=1, patterns="zero", d2d_iters=1))
+        self.assertEqual(cu2.free_calls, 2)
+        self.assertEqual(cu2.host_free_calls, 2)
 
     def test_cli_exit_codes_and_json(self):
         with tempfile.TemporaryDirectory() as tmp:

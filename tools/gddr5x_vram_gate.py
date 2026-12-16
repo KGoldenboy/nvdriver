@@ -317,7 +317,12 @@ def _read_hwmon_snapshot(
         elif name in ("nvdriver", "nvidia"):
             matching_by_name.append(directory)
 
-    selected = matching_by_path if matching_by_path else matching_by_name
+    if matching_by_path:
+        selected = matching_by_path
+    elif len(matching_by_name) == 1:
+        selected = matching_by_name
+    else:
+        selected = []
     snapshot: dict[str, int | str | None] = {}
     for directory in selected:
         for sensor in HWMON_SENSORS:
@@ -383,27 +388,29 @@ def _check_multi_context(cu, device: int) -> None:
     for attempt in range(2):
         ctx = ctypes.c_void_p()
         _check_rc(cu.cuCtxCreate_v2(ctypes.byref(ctx), 0, device), "cuCtxCreate_v2")
-        ctx_ok = False
+        body_ok = False
+        cleanup_errors: list[str] = []
+        ptr_value: int | None = None
         try:
             ptr = ctypes.c_uint64()
             _check_rc(cu.cuMemAlloc_v2(ctypes.byref(ptr), size), "cuMemAlloc_v2")
-            mem_ok = False
-            try:
-                _check_rc(cu.cuMemcpyHtoD_v2(ptr.value, tx_addr, size), "cuMemcpyHtoD_v2")
-                _check_rc(cu.cuMemcpyDtoH_v2(rx_addr, ptr.value, size), "cuMemcpyDtoH_v2")
-                _check_rc(cu.cuCtxSynchronize(), "cuCtxSynchronize")
-                if not _buffers_equal(memoryview(rx), memoryview(tx)):
-                    raise GateError(f"multi-context check mismatch on context {attempt}")
-                mem_ok = True
-            finally:
-                rc = cu.cuMemFree_v2(ptr.value)
-                if mem_ok:
-                    _check_rc(rc, "cuMemFree_v2")
-            ctx_ok = True
+            ptr_value = int(ptr.value)
+            _check_rc(cu.cuMemcpyHtoD_v2(ptr_value, tx_addr, size), "cuMemcpyHtoD_v2")
+            _check_rc(cu.cuMemcpyDtoH_v2(rx_addr, ptr_value, size), "cuMemcpyDtoH_v2")
+            _check_rc(cu.cuCtxSynchronize(), "cuCtxSynchronize")
+            if not _buffers_equal(memoryview(rx), memoryview(tx)):
+                raise GateError(f"multi-context check mismatch on context {attempt}")
+            body_ok = True
         finally:
-            rc = cu.cuCtxDestroy_v2(ctx)
-            if ctx_ok:
-                _check_rc(rc, "cuCtxDestroy_v2")
+            if ptr_value is not None:
+                rc = int(cu.cuMemFree_v2(ptr_value))
+                if rc != 0:
+                    cleanup_errors.append(f"cuMemFree_v2 failed (CUresult={rc})")
+            rc = int(cu.cuCtxDestroy_v2(ctx))
+            if rc != 0:
+                cleanup_errors.append(f"cuCtxDestroy_v2 failed (CUresult={rc})")
+            if body_ok and cleanup_errors:
+                raise GateError("; ".join(cleanup_errors))
 
 
 def _alloc_host_buffer(cu, nbytes: int):
@@ -420,11 +427,21 @@ def _alloc_host_buffer(cu, nbytes: int):
     return buf, view, ctypes.addressof(view), None
 
 
-def _free_host_buffer(cu, pinned_ptr) -> None:
+def _free_host_buffer(cu, pinned_ptr) -> int:
     if pinned_ptr:
         free_fn = getattr(cu, "cuMemFreeHost", None)
         if free_fn is not None:
-            free_fn(pinned_ptr)
+            return int(free_fn(pinned_ptr))
+    return 0
+
+
+def _d2d_poison_pattern(pattern: str) -> str:
+    return {
+        "zero": "ones",
+        "ones": "zero",
+        "aa55": "55aa",
+        "55aa": "aa55",
+    }.get(pattern, "ones")
 
 
 def run_gate(cu, args) -> dict:
@@ -473,6 +490,7 @@ def run_gate(cu, args) -> dict:
     bit_flips_detected = 0
     first_mismatch: dict | None = None
 
+    body_ok = False
     try:
         tx_buf, _tx_keep, tx_addr, tx_pinned = _alloc_host_buffer(cu, chunk_bytes)
         rx_buf, _rx_keep, rx_addr, rx_pinned = _alloc_host_buffer(cu, chunk_bytes)
@@ -488,7 +506,7 @@ def run_gate(cu, args) -> dict:
         if len(ptrs) >= 2:
             idx_pairs = [(i, i + 1) for i in range(0, len(ptrs) - 1, 2)]
             if len(ptrs) % 2 == 1:
-                idx_pairs.append((len(ptrs) - 2, len(ptrs) - 1))
+                idx_pairs.append((len(ptrs) - 3, len(ptrs) - 1))
         d2d_pairs = [(ptrs[src_idx], ptrs[dst_idx]) for src_idx, dst_idx in idx_pairs]
         d2d_dst_indices = sorted({dst_idx for _, dst_idx in idx_pairs})
         fixed_d2d_pattern = next((p for p in patterns if p != "addr_xor"), None)
@@ -520,41 +538,6 @@ def run_gate(cu, args) -> dict:
                     h2d_seconds += time.perf_counter() - started
                     h2d_bytes += chunk_bytes
 
-                if d2d_pairs:
-                    run_d2d = (
-                        pattern == fixed_d2d_pattern
-                        if fixed_d2d_pattern is not None
-                        else pattern == "addr_xor"
-                    )
-                    if run_d2d:
-                        d2d_samples.extend(
-                            _measure_d2d_pairs(cu, d2d_pairs, chunk_bytes, d2d_iters)
-                        )
-                        for src_idx, dst_idx in idx_pairs:
-                            d2d_chunks_touched.add(src_idx)
-                            d2d_chunks_touched.add(dst_idx)
-                        if chunk_specific:
-                            for dst_idx in d2d_dst_indices:
-                                if addr_xor_state is None:
-                                    fill_pattern(tx_buf, pattern, dst_idx, pass_index)
-                                else:
-                                    _retarget_addr_xor(
-                                        tx_buf,
-                                        addr_xor_state[0],
-                                        addr_xor_state[1],
-                                        dst_idx,
-                                        pass_index,
-                                    )
-                                addr_xor_state = (dst_idx, pass_index)
-                                started = time.perf_counter()
-                                _check_rc(
-                                    cu.cuMemcpyHtoD_v2(ptrs[dst_idx], tx_addr, chunk_bytes),
-                                    "cuMemcpyHtoD_v2",
-                                )
-                                _check_rc(cu.cuCtxSynchronize(), "cuCtxSynchronize")
-                                h2d_seconds += time.perf_counter() - started
-                                h2d_bytes += chunk_bytes
-
                 for chunk_index, ptr in enumerate(ptrs):
                     if chunk_specific:
                         if addr_xor_state is None:
@@ -584,12 +567,83 @@ def run_gate(cu, args) -> dict:
                         bit_flips_detected += 1
                         if first_mismatch is None:
                             first_mismatch = mismatch
+
+                if d2d_pairs:
+                    run_d2d = (
+                        pattern == fixed_d2d_pattern
+                        if fixed_d2d_pattern is not None
+                        else pattern == "addr_xor"
+                    )
+                    if run_d2d:
+                        if not chunk_specific:
+                            fill_pattern(tx_buf, _d2d_poison_pattern(pattern), 0, pass_index)
+                            for dst_idx in d2d_dst_indices:
+                                started = time.perf_counter()
+                                _check_rc(
+                                    cu.cuMemcpyHtoD_v2(ptrs[dst_idx], tx_addr, chunk_bytes),
+                                    "cuMemcpyHtoD_v2",
+                                )
+                                _check_rc(cu.cuCtxSynchronize(), "cuCtxSynchronize")
+                                h2d_seconds += time.perf_counter() - started
+                                h2d_bytes += chunk_bytes
+                            fill_pattern(tx_buf, pattern, 0, pass_index)
+                            addr_xor_state = None
+                        d2d_samples.extend(
+                            _measure_d2d_pairs(cu, d2d_pairs, chunk_bytes, d2d_iters)
+                        )
+                        for src_idx, dst_idx in idx_pairs:
+                            d2d_chunks_touched.add(src_idx)
+                            d2d_chunks_touched.add(dst_idx)
+                        for src_idx, dst_idx in idx_pairs:
+                            if chunk_specific:
+                                if addr_xor_state is None:
+                                    fill_pattern(tx_buf, pattern, src_idx, pass_index)
+                                else:
+                                    _retarget_addr_xor(
+                                        tx_buf,
+                                        addr_xor_state[0],
+                                        addr_xor_state[1],
+                                        src_idx,
+                                        pass_index,
+                                    )
+                                addr_xor_state = (src_idx, pass_index)
+                            started = time.perf_counter()
+                            _check_rc(
+                                cu.cuMemcpyDtoH_v2(rx_addr, ptrs[dst_idx], chunk_bytes),
+                                "cuMemcpyDtoH_v2",
+                            )
+                            _check_rc(cu.cuCtxSynchronize(), "cuCtxSynchronize")
+                            d2h_seconds += time.perf_counter() - started
+                            d2h_bytes += chunk_bytes
+                            mismatch = verify_pattern(
+                                memoryview(rx_buf),
+                                memoryview(tx_buf),
+                                dst_idx,
+                                pass_index,
+                                pattern,
+                            )
+                            if mismatch is not None:
+                                bit_flips_detected += 1
+                                if first_mismatch is None:
+                                    first_mismatch = mismatch
+        body_ok = True
     finally:
+        cleanup_errors: list[str] = []
         for ptr in ptrs:
-            cu.cuMemFree_v2(ptr)
-        _free_host_buffer(cu, rx_pinned)
-        _free_host_buffer(cu, tx_pinned)
-        cu.cuCtxDestroy_v2(ctx)
+            rc = int(cu.cuMemFree_v2(ptr))
+            if rc != 0:
+                cleanup_errors.append(f"cuMemFree_v2 failed (CUresult={rc})")
+        rc = _free_host_buffer(cu, rx_pinned)
+        if rc != 0:
+            cleanup_errors.append(f"cuMemFreeHost failed (CUresult={rc})")
+        rc = _free_host_buffer(cu, tx_pinned)
+        if rc != 0:
+            cleanup_errors.append(f"cuMemFreeHost failed (CUresult={rc})")
+        rc = int(cu.cuCtxDestroy_v2(ctx))
+        if rc != 0:
+            cleanup_errors.append(f"cuCtxDestroy_v2 failed (CUresult={rc})")
+        if body_ok and cleanup_errors:
+            raise GateError("; ".join(cleanup_errors))
 
     d2d_median = float(statistics.median(d2d_samples)) if d2d_samples else 0.0
     d2d_p10 = _percentile(d2d_samples, 0.10) if d2d_samples else 0.0
