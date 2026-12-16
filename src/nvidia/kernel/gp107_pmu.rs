@@ -525,11 +525,14 @@ impl BoardGroups {
         {
             let boot0 = guard.read(0x0000_0000)?;
             let pci_id = guard.read(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
-            let factory = gp10x_boost3::Boost3VbiosConfig::from_rom(image.bytes(), boot0, pci_id)
-                .map_or(0, |cfg| cfg.factory_delta_khz);
-            gp10x_boost3::effective_gpc_delta_khz(
-                factory,
-                crate::adapter_start::effective_gp10x_boost3_offset_mhz(),
+            gp10x_boost3::Boost3VbiosConfig::from_rom(image.bytes(), boot0, pci_id).map_or(
+                0,
+                |cfg| {
+                    gp10x_boost3::effective_gpc_delta_khz(
+                        cfg.factory_delta_khz,
+                        crate::adapter_start::effective_gp10x_boost3_offset_mhz(),
+                    )
+                },
             )
         } else {
             0
@@ -2870,7 +2873,7 @@ impl ClockHardware {
                     gddr5x_baseline,
                 )
             },
-            |(io, _, _, _, _, _)| {
+            |(io, _, _, _, _, gddr5x_baseline)| {
                 let (Ok(mux_f0), Ok(ref_coeff), Ok(ref_sdm)) = (
                     io.register(0x0013_73f0),
                     io.register(0x0013_2024),
@@ -2881,10 +2884,12 @@ impl ClockHardware {
                 io.note(0x4c47_01f1, mux_f0);
                 io.note(0x4c47_01f2, ref_coeff);
                 // GP104: a P8 clock is not enough after a failed retrain; DRAM training must
-                // also read complete on every FBP, or the board stays quarantined.
+                // also read complete on every FBP, or the board stays quarantined. A pending
+                // GDDR5X timing snapshot likewise blocks lowering the rail.
                 gp10x_mclk_p0::mclk_reads_p8(mux_f0, ref_coeff, ref_sdm)
                     && (active_subp0 != gp104_mclk::SCOPE_TAG
                         || gp104_mclk::training_clean(|reg| io.register(reg).ok()))
+                    && gddr5x_baseline.is_none()
             },
             |(io, transport, _, packet_buf, _, _)| {
                 let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
@@ -3282,12 +3287,15 @@ impl ClockHardware {
     }
 
     #[inline(never)]
-    fn apply_gddr5x_timings_post_p0(&mut self, io: &mut PmuIo<'_, '_>) {
+    fn apply_gddr5x_timings_post_p0(
+        &mut self,
+        io: &mut PmuIo<'_, '_>,
+    ) -> Result<(), NvStatus> {
         use gddr5x_timings::{apply_profile, Gddr5xTimingError, Gddr5xTimingProfile};
         let target =
             crate::adapter_start::effective_gddr5x_timing_profile(io.aperture.guard.pci_token());
         if target == Gddr5xTimingProfile::Stock {
-            return;
+            return Ok(());
         }
         match apply_profile(io, target) {
             Ok(outcome) => {
@@ -3295,10 +3303,12 @@ impl ClockHardware {
                 io.note(0x4c47_0280, outcome.written_config3);
                 io.note(0x4c47_0281, outcome.written_config4);
                 self.gddr5x_p0_baseline = Some(outcome.snapshot);
+                Ok(())
             }
             Err(Gddr5xTimingError::RollbackFailed { baseline }) => {
                 io.note(0x4c47_0282, 0xdead);
                 self.gddr5x_p0_baseline = Some(baseline);
+                Err(INVALID_STATE)
             }
             Err(err) => {
                 let code = match err {
@@ -3313,6 +3323,7 @@ impl ClockHardware {
                 };
                 io.note(0x4c47_0282, code);
                 self.gddr5x_p0_baseline = None;
+                Ok(())
             }
         }
     }
@@ -3321,18 +3332,21 @@ impl ClockHardware {
     fn restore_gddr5x_timings_pre_down(
         io: &mut PmuIo<'_, '_>,
         baseline: &mut Option<gddr5x_timings::Gddr5xTimingSnapshot>,
-    ) {
-        if let Some(snap) = *baseline {
-            match gddr5x_timings::restore_baseline(io, &snap) {
-                Ok(()) => {
-                    io.note(0x4c47_0283, snap.config3);
-                    io.note(0x4c47_0284, snap.config4);
-                    *baseline = None;
-                }
-                Err(_) => {
-                    io.note(0x4c47_0285, 0xdead);
-                    *baseline = Some(snap);
-                }
+    ) -> Result<(), NvStatus> {
+        let Some(snap) = *baseline else {
+            return Ok(());
+        };
+        match gddr5x_timings::restore_baseline(io, &snap) {
+            Ok(()) => {
+                io.note(0x4c47_0283, snap.config3);
+                io.note(0x4c47_0284, snap.config4);
+                *baseline = None;
+                Ok(())
+            }
+            Err(_) => {
+                io.note(0x4c47_0285, 0xdead);
+                *baseline = Some(snap);
+                Err(INVALID_STATE)
             }
         }
     }
@@ -3382,10 +3396,13 @@ impl ClockHardware {
                 }
             };
             self.mclk_touched = true;
-            let res = Self::run_gp104_steps(io, transport, self.seq_buf.as_mut().ok_or(INVALID_STATE)?, steps);
+            let mut res = Self::run_gp104_steps(io, transport, self.seq_buf.as_mut().ok_or(INVALID_STATE)?, steps);
             if res.is_ok() {
                 self.mclk_p0_active = true;
-                self.apply_gddr5x_timings_post_p0(io);
+                if let Err(err) = self.apply_gddr5x_timings_post_p0(io) {
+                    io.note(0x4c47_01df, err.0 | 0x0400_0000);
+                    res = Err(err);
+                }
             } else if let Err(err) = res {
                 io.note(0x4c47_01df, err.0 | 0x0400_0000);
             }
@@ -3441,8 +3458,12 @@ impl ClockHardware {
             Self::write_fbpa_050_all(io, true)?;
             Ok(())
         })();
+        let mut res = res;
         if res.is_ok() {
-            self.apply_gddr5x_timings_post_p0(io);
+            if let Err(err) = self.apply_gddr5x_timings_post_p0(io) {
+                io.note(0x4c47_01df, err.0);
+                res = Err(err);
+            }
             Self::log_mclk_snapshot(io, 0x0302);
         } else if let Err(err) = res {
             io.note(0x4c47_01df, err.0);
@@ -3467,7 +3488,7 @@ impl ClockHardware {
         if !*mclk_p0_active {
             return Ok(());
         }
-        Self::restore_gddr5x_timings_pre_down(io, gddr5x_p0_baseline);
+        Self::restore_gddr5x_timings_pre_down(io, gddr5x_p0_baseline)?;
         if active_subp0 == gp104_mclk::SCOPE_TAG {
             let down = match gp104_mclk::board_for(io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?) {
                 Some(board) => board.down,

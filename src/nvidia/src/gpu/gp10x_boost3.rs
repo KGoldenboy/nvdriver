@@ -1626,6 +1626,7 @@ impl Boost3Governor {
 
         let cap = cap_idx.min(ladder_len - 1);
         let cur = self.current_idx.min(ladder_len - 1);
+        let step_down_floor = floor.min(cur);
 
         // Emergency power overshoot (> +25 W above cap): drop straight to `rated` when boosted,
         // or shed sub-rated rungs aggressively when already enforcing a lowered power cap.
@@ -1635,15 +1636,15 @@ impl Boost3Governor {
             } else {
                 let over_mw = power_mw - rated_power_mw;
                 let drop_bins = ((over_mw / 6_000) as usize).clamp(2, 6);
-                cur.saturating_sub(drop_bins).max(floor).min(cap)
+                cur.saturating_sub(drop_bins).max(step_down_floor).min(cap)
             }
         } else if power_mw > rated_power_mw {
             let over_mw = power_mw - rated_power_mw;
             let div = if floor < rated { 4_000 } else { 8_000 };
             let drop_bins = ((over_mw / div) as usize).clamp(1, 6);
-            cur.saturating_sub(drop_bins).max(floor).min(cap)
+            cur.saturating_sub(drop_bins).max(step_down_floor).min(cap)
         } else if temp_c >= thermal_target_c {
-            cur.saturating_sub(2).max(floor).min(cap)
+            cur.saturating_sub(2).max(step_down_floor).min(cap)
         } else if cur > cap {
             cap
         } else if cur < floor {
@@ -3227,6 +3228,41 @@ mod tests {
         );
         assert!(o_fault.fail_closed);
         assert_eq!(o_fault.target_idx, rated_idx);
+    }
+
+    #[test]
+    fn step_down_never_raises_sub_rated_clock_when_floor_rises() {
+        let rated_idx = 10usize;
+        let floor_idx = 10usize;
+        let cur = 4usize;
+        let mut gov = Boost3Governor::new();
+        for (temp_c, power_mw) in [
+            (60u32, Some(160_000u32)),
+            (60u32, Some(140_000u32)),
+            (83u32, Some(130_000u32)),
+        ] {
+            gov.reset_to(cur);
+            let outcome = gov.step_checked_with_floor(
+                Some(temp_c),
+                power_mw,
+                Boost3FaultKind::None,
+                24,
+                rated_idx,
+                floor_idx,
+                23,
+                130_000,
+                83,
+                false,
+            );
+            assert!(!outcome.fail_closed);
+            assert!(
+                outcome.target_idx <= cur,
+                "step-down raised clock: {} > {}",
+                outcome.target_idx,
+                cur
+            );
+            assert!(gov.current_idx() <= cur);
+        }
     }
 
     #[test]

@@ -1050,15 +1050,18 @@ pub const fn pwr_limits_for_arch(arch: [u32; 3]) -> PwrLimits {
     }
 }
 
-/// Returns the power policy envelope for `[arch, imp, rev]`, honoring a VBIOS-rated cap when present.
-pub const fn pwr_limits_for_gpu(arch: [u32; 3], vbios_rated_mw: u32) -> PwrLimits {
+/// Returns the power policy envelope for `[arch, imp, rev]`, honoring board power
+/// policy bounds and a VBIOS-rated cap when present.
+pub const fn pwr_limits_for_gpu(arch: [u32; 3], pci_id: u32, vbios_rated_mw: u32) -> PwrLimits {
     if is_gv11b_arch(arch) {
         GV11B_PWR_LIMITS
     } else if vbios_rated_mw != 0 {
+        let (min_mw, _rated_ceiling, max_mw) =
+            crate::gpu::gp10x_boost3::power_policy_bounds(pci_id);
         PwrLimits {
-            min_mw: vbios_rated_mw / 2,
+            min_mw,
             default_mw: vbios_rated_mw,
-            max_mw: vbios_rated_mw.saturating_mul(120) / 100,
+            max_mw,
         }
     } else {
         pwr_limits_for_arch(arch)
@@ -2054,17 +2057,46 @@ mod tests {
 
     #[test]
     fn gpu_power_limits_honor_vbios_rated_cap_when_known() {
+        let limits = pwr_limits_for_gpu([0x130, 4, 0xa1], 0x1b80_10de, 180_000);
         assert_eq!(
-            pwr_limits_for_gpu([0x130, 4, 0xa1], 180_000),
+            limits,
             PwrLimits {
                 min_mw: 90_000,
                 default_mw: 180_000,
-                max_mw: 216_000,
+                max_mw: 252_000,
             }
         );
-        assert_eq!(pwr_limits_for_gpu([0x130, 4, 0xa1], 0), GV100_PWR_LIMITS);
+        let mut slot = 0u32;
+        let mut req = [0u8; 12];
+        req[4..8].copy_from_slice(&240_000u32.to_le_bytes());
         assert_eq!(
-            pwr_limits_for_gpu([0x150, 0xb, 0xa2], 180_000),
+            pmgr_pwr_policy_limit_arb_input_set_for_limits(limits, &mut slot, &mut req),
+            status::OK
+        );
+        assert_eq!(slot, 240_000);
+        req[4..8].copy_from_slice(&260_000u32.to_le_bytes());
+        assert_eq!(
+            pmgr_pwr_policy_limit_arb_input_set_for_limits(limits, &mut slot, &mut req),
+            status::INVALID_ARGUMENT
+        );
+        req[4..8].copy_from_slice(&90_000u32.to_le_bytes());
+        assert_eq!(
+            pmgr_pwr_policy_limit_arb_input_set_for_limits(limits, &mut slot, &mut req),
+            status::OK
+        );
+        assert_eq!(slot, 90_000);
+        req[4..8].copy_from_slice(&89_999u32.to_le_bytes());
+        assert_eq!(
+            pmgr_pwr_policy_limit_arb_input_set_for_limits(limits, &mut slot, &mut req),
+            status::INVALID_ARGUMENT
+        );
+
+        assert_eq!(
+            pwr_limits_for_gpu([0x130, 4, 0xa1], 0x1b80_10de, 0),
+            GV100_PWR_LIMITS
+        );
+        assert_eq!(
+            pwr_limits_for_gpu([0x150, 0xb, 0xa2], 0x15b0_10de, 180_000),
             GV11B_PWR_LIMITS
         );
     }
