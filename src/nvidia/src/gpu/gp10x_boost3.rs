@@ -111,6 +111,22 @@ pub const fn power_policy_bounds(pci_id: u32) -> (u32, u32, u32) {
         (MIN_POWER_LIMIT_MW, MAX_RATED_POWER_MW, MAX_POWER_LIMIT_MW)
     }
 }
+
+/// Resolve the effective Boost 3.0 power cap in mW from VBIOS rated TDP and an optional
+/// runtime `nvidia-smi -pl` override (`0` = no override).
+pub const fn effective_power_cap_mw(pci_id: u32, rated_power_mw: u32, override_mw: u32) -> u32 {
+    if override_mw == 0 {
+        return rated_power_mw;
+    }
+    let (min_floor, _rated_ceil, max_ceil) = power_policy_bounds(pci_id);
+    if override_mw < min_floor {
+        min_floor
+    } else if override_mw > max_ceil {
+        max_ceil
+    } else {
+        override_mw
+    }
+}
 pub const DEFAULT_THERMAL_TARGET_C: u32 = 84;
 pub const MIN_THERMAL_TARGET_C: u32 = 65;
 
@@ -2806,5 +2822,83 @@ mod tests {
         assert_eq!(s2.power_cap_mw, 0);
         assert_eq!(s2.pstate, u8::MAX);
         assert!(!s2.boost3_active);
+    }
+
+    #[test]
+    fn effective_power_cap_mw_respects_override_and_board_bounds() {
+        assert_eq!(effective_power_cap_mw(PCI_ID_GTX_1080, 180_000, 0), 180_000);
+        assert_eq!(
+            effective_power_cap_mw(PCI_ID_GTX_1080, 180_000, 130_000),
+            130_000
+        );
+        assert_eq!(
+            effective_power_cap_mw(PCI_ID_GTX_1080, 180_000, 50_000),
+            GP104_MIN_POWER_LIMIT_MW
+        );
+        assert_eq!(
+            effective_power_cap_mw(PCI_ID_GTX_1080, 180_000, 400_000),
+            GP104_MAX_POWER_LIMIT_MW
+        );
+        assert_eq!(
+            effective_power_cap_mw(PCI_ID_GTX_1080_TI, 250_000, 50_000),
+            MIN_POWER_LIMIT_MW
+        );
+        assert_eq!(
+            effective_power_cap_mw(PCI_ID_GTX_1080_TI, 250_000, 400_000),
+            MAX_POWER_LIMIT_MW
+        );
+    }
+
+    #[test]
+    fn governor_enforces_overridden_130w_cap() {
+        let cap_mw = effective_power_cap_mw(PCI_ID_GTX_1080, 180_000, 130_000);
+        assert_eq!(cap_mw, 130_000);
+
+        let mut gov = Boost3Governor::new();
+        // Below cap - 12 W hysteresis (118 W): steps up smoothly.
+        for _ in 0..3 {
+            let o = gov.step_checked(
+                Some(60),
+                Some(110_000),
+                Boost3FaultKind::None,
+                20,
+                19,
+                cap_mw,
+                83,
+                false,
+            );
+            assert!(!o.fail_closed);
+            assert!(o.target_idx > 0);
+        }
+        let peak_idx = gov.current_idx();
+        assert!(peak_idx > 1);
+
+        // Above overridden 130 W cap (140 W) even though well below VBIOS 180 W: steps down.
+        let o_over = gov.step_checked(
+            Some(62),
+            Some(140_000),
+            Boost3FaultKind::None,
+            20,
+            19,
+            cap_mw,
+            83,
+            false,
+        );
+        assert!(!o_over.fail_closed);
+        assert!(o_over.target_idx < peak_idx);
+
+        // > +25 W emergency overshoot above 130 W (160 W): drops straight to rated (idx 0).
+        let o_emerg = gov.step_checked(
+            Some(64),
+            Some(160_000),
+            Boost3FaultKind::None,
+            20,
+            19,
+            cap_mw,
+            83,
+            false,
+        );
+        assert!(!o_emerg.fail_closed);
+        assert_eq!(o_emerg.target_idx, 0);
     }
 }

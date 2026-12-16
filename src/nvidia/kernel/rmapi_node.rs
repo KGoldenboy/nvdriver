@@ -2055,7 +2055,8 @@ pub(crate) fn gp10x_publish_power_volt(
     pci: *mut core::ffi::c_void,
     volt_uv: u32,
     power_mw: u32,
-    power_cap_mw: u32,
+    vbios_cap_mw: u32,
+    hwmon_cap_mw: u32,
     gpc_mhz: Option<u32>,
 ) {
     #[cfg(not(test))]
@@ -2078,11 +2079,11 @@ pub(crate) fn gp10x_publish_power_volt(
         if !pci.is_null() {
             let gpu_id = nv_rs_pci_gpu_id(pci);
             if gpu_id != u32::MAX {
-                GP10X_TELEMETRY.publish_power_volt(gpu_id, volt_uv, power_mw, power_cap_mw);
-                if power_cap_mw != 0 {
+                GP10X_TELEMETRY.publish_power_volt(gpu_id, volt_uv, power_mw, vbios_cap_mw);
+                if hwmon_cap_mw != 0 {
                     nv_rs_hwmon_set_limits(
                         gpu_id,
-                        power_cap_mw,
+                        hwmon_cap_mw,
                         nv_rs_core::gpu::gp10x_mclk_p0::THERMAL_COOLDOWN_DEFAULT_C,
                         nv_rs_core::gpu::gp10x_mclk_p0::THERMAL_HARD_LATCH_C,
                     );
@@ -2098,8 +2099,30 @@ pub(crate) fn gp10x_publish_power_volt(
     }
     #[cfg(test)]
     {
-        let _ = (pci, volt_uv, power_mw, power_cap_mw, gpc_mhz);
+        let _ = (pci, volt_uv, power_mw, vbios_cap_mw, hwmon_cap_mw, gpc_mhz);
     }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn gp10x_power_limit_override_mw(pci: *mut core::ffi::c_void) -> u32 {
+    #[cfg(not(test))]
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+        }
+        if !pci.is_null() {
+            let gpu_id = nv_rs_pci_gpu_id(pci);
+            if gpu_id != u32::MAX {
+                return gpu_power_limit_mw(gpu_id);
+            }
+        }
+    }
+    #[cfg(test)]
+    {
+        let _ = pci;
+    }
+    0
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -4473,6 +4496,18 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                                     fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
                                 }
                                 nv_rs_rmapi_set_power_cap_mw(gid, f.power_limit_mw);
+                                #[cfg(not(test))]
+                                {
+                                    unsafe extern "C" {
+                                        fn nv_rs_hwmon_set_limits(
+                                            gpu_id: u32,
+                                            power_cap_mw: u32,
+                                            temp_max_c: u32,
+                                            temp_crit_c: u32,
+                                        );
+                                    }
+                                    nv_rs_hwmon_set_limits(gid, f.power_limit_mw, 0, 0);
+                                }
                             }
                         } else if (cmd & 0xffff_0000) == 0xa06f_0000
                             || (cmd & 0xffff_0000) == 0xc36f_0000
