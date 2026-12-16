@@ -234,7 +234,7 @@ pub const fn gv100_vram_window(vram_usable: u64) -> (u64, u64, u64) {
 
 /// Computes `(vram_cursor, vram_floor, video_last)` for Maxwell/Pascal legacy pre-GSP GPUs:
 /// - `vram_bytes == 0` (unprobed fallback): assumes 16 GiB (`0x4_0000_0000`).
-/// - `vram_bytes >= 512 MiB`: reserves `min(total / 8, 512 MiB)` at top with a 48 MiB top guard.
+/// - `vram_bytes >= 512 MiB`: reserves `min(total / 8, 128 MiB)` at top with a 48 MiB top guard.
 /// - `0 < vram_bytes < 512 MiB` (small `vram_limit_mb` / `vram_limit_map` clamp): scales the
 ///   reserved region (`total / 8`) and top guard (`reserved / 4`) strictly inside `[0, vram_bytes)`
 ///   so `video_last < vram_floor <= vram_cursor <= vram_bytes` always holds.
@@ -247,10 +247,10 @@ pub const fn legacy_vram_window(vram_bytes: u64) -> (u64, u64, u64) {
         return (cursor, floor, floor - 1);
     }
     if vram_bytes >= 512 * 1024 * 1024 {
-        let reserved = if vram_bytes / 8 < 512 * 1024 * 1024 {
+        let reserved = if vram_bytes / 8 < 128 * 1024 * 1024 {
             (vram_bytes / 8) & !0xfff
         } else {
-            512 * 1024 * 1024
+            128 * 1024 * 1024
         };
         let floor = vram_bytes.saturating_sub(reserved);
         let cursor = vram_bytes.saturating_sub(48 * 1024 * 1024);
@@ -776,5 +776,13 @@ mod tests {
             assert!(floor < cursor, "legacy mb={mb}");
             assert!(cursor < limit, "legacy mb={mb}");
         }
+        assert_eq!(
+            legacy_vram_window(8 << 30),
+            (
+                (8 << 30) - (48 << 20),
+                (8 << 30) - (128 << 20),
+                (8 << 30) - (128 << 20) - 1,
+            )
+        );
     }
 }

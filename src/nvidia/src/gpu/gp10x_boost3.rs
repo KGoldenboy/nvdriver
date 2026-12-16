@@ -87,6 +87,27 @@ pub const MIN_BOOST3_VREL_UV: u32 = 900_000;
 /// Hard ceiling matching stock `nvidia-smi` Max Clocks (1987 MHz SM = 3974 MHz GPC2CLK).
 pub const MAX_BOOST3_GPC2_MHZ: u16 = 3_974;
 pub const MAX_FACTORY_DELTA_KHZ: i32 = 200_000;
+/// Maximum opt-in user Boost 3.0 SM clock offset in MHz (`gp10x_boost3_offset_mhz`).
+pub const MAX_BOOST3_USER_OFFSET_SM_MHZ: u32 = 150;
+/// Combined hard ceiling for `factory_delta_khz + user_offset_gpc2_khz` (350 MHz GPC2CLK / 175 MHz SM).
+pub const MAX_BOOST3_TOTAL_DELTA_KHZ: i32 = 350_000;
+
+/// Combine VBIOS `factory_delta_khz` (GPC2CLK kHz) with opt-in `gp10x_boost3_offset_mhz` (SM MHz).
+#[inline]
+pub const fn effective_gpc_delta_khz(factory_delta_khz: i32, user_offset_mhz: u32) -> i32 {
+    let clamped_offset_mhz = if user_offset_mhz > MAX_BOOST3_USER_OFFSET_SM_MHZ {
+        MAX_BOOST3_USER_OFFSET_SM_MHZ
+    } else {
+        user_offset_mhz
+    };
+    let offset_gpc2_khz = (clamped_offset_mhz * 2_000) as i32;
+    let total = factory_delta_khz.saturating_add(offset_gpc2_khz);
+    if total > MAX_BOOST3_TOTAL_DELTA_KHZ {
+        MAX_BOOST3_TOTAL_DELTA_KHZ
+    } else {
+        total
+    }
+}
 
 pub const MIN_POWER_LIMIT_MW: u32 = 125_000;
 pub const MAX_RATED_POWER_MW: u32 = 250_000;
@@ -1308,7 +1329,8 @@ impl Boost3Ladder {
                     if pt.voltage_uv < min_uv || pt.voltage_uv > rated_peak.rail.target_uv {
                         continue;
                     }
-                    let rounded_gpc_mhz = gpc_scale.round_down(pt.frequency_mhz);
+                    let eff_mhz = pt.frequency_mhz.saturating_add(delta_mhz).min(max_gpc_mhz);
+                    let rounded_gpc_mhz = gpc_scale.round_down(eff_mhz);
                     let gpc_khz = rounded_gpc_mhz.saturating_mul(1000);
                     if rounded_gpc_mhz < min_gpc_mhz || gpc_khz >= rated_peak.clocks.gpc_khz {
                         continue;
@@ -1617,7 +1639,8 @@ impl Boost3Governor {
             }
         } else if power_mw > rated_power_mw {
             let over_mw = power_mw - rated_power_mw;
-            let drop_bins = ((over_mw / 8_000) as usize).clamp(1, 6);
+            let div = if floor < rated { 4_000 } else { 8_000 };
+            let drop_bins = ((over_mw / div) as usize).clamp(1, 6);
             cur.saturating_sub(drop_bins).max(floor).min(cap)
         } else if temp_c >= thermal_target_c {
             cur.saturating_sub(2).max(floor).min(cap)
@@ -3204,5 +3227,59 @@ mod tests {
         );
         assert!(o_fault.fail_closed);
         assert_eq!(o_fault.target_idx, rated_idx);
+    }
+
+    #[test]
+    fn effective_gpc_delta_khz_bounds_and_sum() {
+        assert_eq!(effective_gpc_delta_khz(0, 0), 0);
+        assert_eq!(effective_gpc_delta_khz(0, 75), 150_000);
+        assert_eq!(effective_gpc_delta_khz(0, 150), 300_000);
+        assert_eq!(effective_gpc_delta_khz(0, 999), 300_000);
+        assert_eq!(effective_gpc_delta_khz(152_000, 75), 302_000);
+        assert_eq!(
+            effective_gpc_delta_khz(152_000, 150),
+            MAX_BOOST3_TOTAL_DELTA_KHZ
+        );
+    }
+
+    #[test]
+    fn sub_rated_ladder_applies_offset_and_converges_faster() {
+        let (rom, fll_group, status, rated) = make_synthetic_clock_rom();
+        let mut base = Boost3Ladder::empty();
+        let n_base = base
+            .populate_from_curve_with_sub_rated(&rom, &fll_group, &status, rated, 0, 1_200_000)
+            .unwrap();
+        let mut boosted = Boost3Ladder::empty();
+        let n_off = boosted
+            .populate_from_curve_with_sub_rated(
+                &rom,
+                &fll_group,
+                &status,
+                rated,
+                effective_gpc_delta_khz(0, 75),
+                1_200_000,
+            )
+            .unwrap();
+        assert!(n_base > 0 && n_off > 0);
+        assert!(
+            boosted.get(0).unwrap().clocks.gpc_khz > base.get(0).unwrap().clocks.gpc_khz,
+            "offset must raise sub-rated rung clocks at same voltage floor"
+        );
+
+        let mut gov = Boost3Governor::new();
+        gov.reset_to(10);
+        let fast = gov.step_checked_with_floor(
+            Some(58),
+            Some(142_000),
+            Boost3FaultKind::None,
+            24,
+            10,
+            0,
+            23,
+            130_000,
+            83,
+            false,
+        );
+        assert_eq!(fast.target_idx, 7);
     }
 }

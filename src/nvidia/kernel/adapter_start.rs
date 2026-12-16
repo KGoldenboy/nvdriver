@@ -66,6 +66,7 @@ unsafe extern "C" {
     fn nv_rs_gp10x_fan_pmu() -> u32;
     fn nv_rs_gp10x_fan_pmu_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_gp10x_boost3() -> u32;
+    fn nv_rs_gp10x_boost3_offset_mhz() -> u32;
     fn nv_rs_gp10x_boost3_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_gp10x_boost3_inject_fault() -> u32;
     fn nv_rs_gp10x_boost3_inject_fault_map_copy(
@@ -1682,6 +1683,10 @@ pub(crate) fn effective_gp10x_boost3(pci: *mut core::ffi::c_void) -> u32 {
     )
 }
 
+pub(crate) fn effective_gp10x_boost3_offset_mhz() -> u32 {
+    unsafe { nv_rs_gp10x_boost3_offset_mhz() }
+}
+
 #[inline(never)]
 pub(crate) fn effective_gp10x_boost3_inject(
     pci: *mut core::ffi::c_void,
@@ -2973,7 +2978,7 @@ fn try_gp107_signed_runtime(
         return Err(-19);
     }
     unsafe { gp107_firmware::scrub_protected_video(lease, profile.id)? };
-    let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
+    let shadow = fb_bytes.checked_sub(0x0300_0000).ok_or(-19)?;
     let (_, runtime_floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(fb_bytes);
     if shadow <= runtime_floor {
         return Ok(false);

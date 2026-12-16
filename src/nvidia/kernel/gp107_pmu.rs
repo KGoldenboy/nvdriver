@@ -525,8 +525,12 @@ impl BoardGroups {
         {
             let boot0 = guard.read(0x0000_0000)?;
             let pci_id = guard.read(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?;
-            gp10x_boost3::Boost3VbiosConfig::from_rom(image.bytes(), boot0, pci_id)
-                .map_or(0, |cfg| cfg.factory_delta_khz)
+            let factory = gp10x_boost3::Boost3VbiosConfig::from_rom(image.bytes(), boot0, pci_id)
+                .map_or(0, |cfg| cfg.factory_delta_khz);
+            gp10x_boost3::effective_gpc_delta_khz(
+                factory,
+                crate::adapter_start::effective_gp10x_boost3_offset_mhz(),
+            )
         } else {
             0
         };
@@ -1580,12 +1584,16 @@ impl Session {
                 .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
         let ladder =
             unsafe { &mut *ladder_buf.ptr.as_ptr().cast::<gp10x_boost3::Boost3Ladder>() };
+        let effective_delta_khz = gp10x_boost3::effective_gpc_delta_khz(
+            cfg.factory_delta_khz,
+            crate::adapter_start::effective_gp10x_boost3_offset_mhz(),
+        );
         let count = match ladder.populate_from_curve_with_sub_rated(
             tables.rom,
             tables.fll,
             status.bytes(),
             rated_peak,
-            cfg.factory_delta_khz,
+            effective_delta_khz,
             vrel_uv,
         ) {
             Ok(n) if n > ladder.rated_idx() + 1 => n,
@@ -2567,7 +2575,10 @@ impl ClockHardware {
             }
         }
         let rated_point = b3.rated_point;
-        let delta = b3.cfg.factory_delta_khz;
+        let delta = gp10x_boost3::effective_gpc_delta_khz(
+            b3.cfg.factory_delta_khz,
+            crate::adapter_start::effective_gp10x_boost3_offset_mhz(),
+        );
         let ladder = unsafe { &mut *b3.ladder.ptr.as_ptr().cast::<gp10x_boost3::Boost3Ladder>() };
         ladder.populate_from_curve_with_sub_rated(rom, fll, vf_bytes, rated_point, delta, vrel)?;
         b3.gov.sync_index_for_clock(cur_gpc, ladder);
