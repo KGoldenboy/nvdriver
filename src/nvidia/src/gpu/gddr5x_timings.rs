@@ -1004,4 +1004,37 @@ mod tests {
             Gddr5xTimingProfile::Stock
         );
     }
+
+    #[test]
+    fn post_p0_apply_and_pre_down_restore_preserve_non_t0_t1_bits() {
+        for (boot0, cfg3, cfg4) in [
+            (BOOT0_GP104_A1, 0x2200_294au32, 0x6d83_0032u32), // GTX 1080 factory P0 (t0=20, t1=6)
+            (BOOT0_GP102_A1, 0x2200_314au32, 0x6d83_0032u32), // GTX 1080 Ti factory P0 (t0=24, t1=6)
+        ] {
+            for (profile, exp_t0, exp_t1) in [
+                (Gddr5xTimingProfile::Mild, MILD_T0, MILD_T1),
+                (
+                    Gddr5xTimingProfile::Aggressive,
+                    AGGRESSIVE_T0,
+                    AGGRESSIVE_T1,
+                ),
+            ] {
+                let mut io = MockBar0::pascal_gddr5x(boot0);
+                io.regs.insert(FBPA_CONFIG3, cfg3);
+                io.regs.insert(FBPA_CONFIG4, cfg4);
+
+                let outcome = apply_profile(&mut io, profile).unwrap();
+                assert_eq!(outcome.snapshot.config3, cfg3);
+                assert_eq!(outcome.snapshot.config4, cfg4);
+                assert_eq!(outcome.to_t0, exp_t0);
+                assert_eq!(outcome.to_t1, exp_t1);
+                assert_eq!(io.regs[&FBPA_CONFIG3], patch_config3_t0(cfg3, exp_t0));
+                assert_eq!(io.regs[&FBPA_CONFIG4], patch_config4_t1(cfg4, exp_t1));
+
+                restore_baseline(&mut io, &outcome.snapshot).unwrap();
+                assert_eq!(io.regs[&FBPA_CONFIG3], cfg3);
+                assert_eq!(io.regs[&FBPA_CONFIG4], cfg4);
+            }
+        }
+    }
 }

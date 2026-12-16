@@ -3577,16 +3577,11 @@ enum Gddr5xApplyOutcome {
     RollbackFailed(nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingSnapshot),
 }
 
-/// Applies opt-in Pascal GP102/GP104 GDDR5X runtime memory timings (#171).
-/// Kept `#[inline(never)]` so the 256-byte BDF map buffer stays out of the caller's frame.
 #[inline(never)]
-fn apply_opt_in_gddr5x_timings(
+pub(crate) fn effective_gddr5x_timing_profile(
     pci: *mut core::ffi::c_void,
-    guard: &mut LockedGpuRegisters,
-) -> Gddr5xApplyOutcome {
-    use nv_rs_core::gpu::gddr5x_timings::{
-        apply_profile, effective_profile_for_bdf, Gddr5xTimingError, Gddr5xTimingProfile,
-    };
+) -> nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingProfile {
+    use nv_rs_core::gpu::gddr5x_timings::{effective_profile_for_bdf, Gddr5xTimingProfile};
     let global_raw = unsafe { nv_rs_gddr5x_timing_profile() };
     let mut map_buf = core::mem::MaybeUninit::<[u8; 256]>::uninit();
     let map_len =
@@ -3595,28 +3590,47 @@ fn apply_opt_in_gddr5x_timings(
     let mut bus = 0u8;
     let mut dev = 0u8;
     let mut func = 0u8;
-    let target =
-        if map_len > 0 && unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) } {
-            let map_slice =
-                unsafe { core::slice::from_raw_parts(map_buf.as_ptr().cast::<u8>(), map_len) };
-            effective_profile_for_bdf(global_raw, map_slice, dom, bus, dev, func)
-        } else {
-            Gddr5xTimingProfile::from_raw(global_raw).unwrap_or(Gddr5xTimingProfile::Stock)
-        };
+    if map_len > 0 && unsafe { nv_rs_pci_bdf(pci, &mut dom, &mut bus, &mut dev, &mut func) } {
+        let map_slice =
+            unsafe { core::slice::from_raw_parts(map_buf.as_ptr().cast::<u8>(), map_len) };
+        effective_profile_for_bdf(global_raw, map_slice, dom, bus, dev, func)
+    } else {
+        Gddr5xTimingProfile::from_raw(global_raw).unwrap_or(Gddr5xTimingProfile::Stock)
+    }
+}
+
+#[inline(never)]
+pub(crate) fn log_gddr5x_timing_outcome(
+    outcome: &nv_rs_core::gpu::gddr5x_timings::Gddr5xTimingOutcome,
+) {
+    unsafe {
+        nv_rs_gddr5x_timing_log(
+            outcome.profile.as_u32(),
+            u32::from(outcome.from_t0),
+            u32::from(outcome.to_t0),
+            u32::from(outcome.from_t1),
+            u32::from(outcome.to_t1),
+        );
+    }
+}
+
+/// Applies opt-in Pascal GP102/GP104 GDDR5X runtime memory timings (#171).
+/// Kept `#[inline(never)]` so the 256-byte BDF map buffer stays out of the caller's frame.
+#[inline(never)]
+fn apply_opt_in_gddr5x_timings(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+) -> Gddr5xApplyOutcome {
+    use nv_rs_core::gpu::gddr5x_timings::{
+        apply_profile, Gddr5xTimingError, Gddr5xTimingProfile,
+    };
+    let target = effective_gddr5x_timing_profile(pci);
     if target == Gddr5xTimingProfile::Stock {
         return Gddr5xApplyOutcome::Unchanged;
     }
     match apply_profile(guard, target) {
         Ok(outcome) => {
-            unsafe {
-                nv_rs_gddr5x_timing_log(
-                    outcome.profile.as_u32(),
-                    u32::from(outcome.from_t0),
-                    u32::from(outcome.to_t0),
-                    u32::from(outcome.from_t1),
-                    u32::from(outcome.to_t1),
-                );
-            }
+            log_gddr5x_timing_outcome(&outcome);
             Gddr5xApplyOutcome::Applied(outcome.snapshot)
         }
         Err(Gddr5xTimingError::RollbackFailed { baseline }) => {

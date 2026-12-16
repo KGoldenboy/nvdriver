@@ -15,7 +15,7 @@ use nv_rs_core::gpu::gp107_clock_transition::{
 };
 use nv_rs_core::gpu::gp107_pmu_init::Framebuffer;
 use nv_rs_core::gpu::{
-    gp107_clock_control, gp107_clock_domains, gp107_clock_fll, gp107_clock_points,
+    gddr5x_timings, gp107_clock_control, gp107_clock_domains, gp107_clock_fll, gp107_clock_points,
     gp107_clock_programs, gp107_clock_pstate, gp107_clock_thermal, gp107_clock_transition,
     gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gp104_mclk, gp10x_boost3, gp10x_fan, gp10x_mclk_p0, gr_level, pmu_bar2,
     pmu_events, pmu_fbq, pmu_irq_service, pmu_level, pmu_ls_start, pmu_unload, pmu_volt,
@@ -280,6 +280,7 @@ struct ClockHardware {
     thermal_last_sample_ns: u64,
     boost_tick_last_ns: u64,
     boost3: Option<Boost3Box>,
+    gddr5x_p0_baseline: Option<gddr5x_timings::Gddr5xTimingSnapshot>,
 }
 
 struct Boost3Box {
@@ -2008,6 +2009,7 @@ impl RuntimeClock {
             core::ptr::addr_of_mut!((*hardware).thermal_last_sample_ns).write(0);
             core::ptr::addr_of_mut!((*hardware).boost_tick_last_ns).write(0);
             core::ptr::addr_of_mut!((*hardware).boost3).write(boost3);
+            core::ptr::addr_of_mut!((*hardware).gddr5x_p0_baseline).write(None);
             core::ptr::addr_of_mut!((*data).boost).write(gp107_boost::State::default());
             core::ptr::addr_of_mut!((*data).owners).write(KernelVec::new());
         }
@@ -2207,8 +2209,9 @@ impl ClockHardware {
         let seq_buf = self.seq_buf.as_mut().ok_or(INVALID_STATE)?;
         let packet_buf = &mut self.packet;
         let mclk_active_flag = &mut self.mclk_p0_active;
+        let gddr5x_baseline = &mut self.gddr5x_p0_baseline;
         let pci = io.aperture.guard.pci_token();
-        let mut ctx = (io, transport, seq_buf, packet_buf, mclk_active_flag);
+        let mut ctx = (io, transport, seq_buf, packet_buf, mclk_active_flag, gddr5x_baseline);
         let res = gp10x_mclk_p0::restore_mclk_clock_and_voltage(
             &mut ctx,
             transport_failed,
@@ -2219,17 +2222,24 @@ impl ClockHardware {
                 voltage_changed: &mut self.voltage_changed,
                 raised: &mut self.raised,
             },
-            |(io, transport, seq_buf, _, mclk_active_flag)| {
-                Self::restore_mclk_p8_inner(io, transport, seq_buf, active_subp0, mclk_active_flag)
+            |(io, transport, seq_buf, _, mclk_active_flag, gddr5x_baseline)| {
+                Self::restore_mclk_p8_inner(
+                    io,
+                    transport,
+                    seq_buf,
+                    active_subp0,
+                    mclk_active_flag,
+                    gddr5x_baseline,
+                )
             },
-            |(io, transport, _, packet_buf, _)| {
+            |(io, transport, _, packet_buf, _, _)| {
                 let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
                     packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
                 BoardGroups::set_fll_requests(io, transport, fll, baseline, false, packet)?;
                 io.note(0x4c47_01ae, 1);
                 Ok(())
             },
-            |(io, transport, _, packet_buf, _)| {
+            |(io, transport, _, packet_buf, _, _)| {
                 let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
                     packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
                 let duty = BoardGroups::set_verified_voltage(io, transport, vid, baseline.rail, packet, true)?;
@@ -2238,7 +2248,7 @@ impl ClockHardware {
             },
         );
         if res.is_ok() {
-            let (io_ref, transport_ref, _, _, _) = ctx;
+            let (io_ref, transport_ref, _, _, _, _) = ctx;
             self.current = self.baseline;
             crate::rmapi_node::gp10x_publish_pstate(pci, 8);
             if let Some(b3) = self.boost3.as_mut() {
@@ -2779,7 +2789,8 @@ impl ClockHardware {
         let Some(seq_buf) = self.seq_buf.as_mut() else { return gp10x_mclk_p0::TeardownOutcome::MclkRestoreFailed(INVALID_STATE); };
         let packet_buf = &mut self.packet;
         let mclk_active_flag = &mut self.mclk_p0_active;
-        let mut ctx = (io, transport, seq_buf, packet_buf, mclk_active_flag);
+        let gddr5x_baseline = &mut self.gddr5x_p0_baseline;
+        let mut ctx = (io, transport, seq_buf, packet_buf, mclk_active_flag, gddr5x_baseline);
         gp10x_mclk_p0::teardown_last_resort(
             &mut ctx,
             gp10x_mclk_p0::TeardownFlags {
@@ -2788,10 +2799,17 @@ impl ClockHardware {
                 clock_changed: &mut self.clock_changed,
                 voltage_changed: &mut self.voltage_changed,
             },
-            |(io, transport, seq_buf, _, mclk_active_flag)| {
-                Self::restore_mclk_p8_inner(io, transport, seq_buf, active_subp0, mclk_active_flag)
+            |(io, transport, seq_buf, _, mclk_active_flag, gddr5x_baseline)| {
+                Self::restore_mclk_p8_inner(
+                    io,
+                    transport,
+                    seq_buf,
+                    active_subp0,
+                    mclk_active_flag,
+                    gddr5x_baseline,
+                )
             },
-            |(io, _, _, _, _)| {
+            |(io, _, _, _, _, _)| {
                 let (Ok(mux_f0), Ok(ref_coeff), Ok(ref_sdm)) = (
                     io.register(0x0013_73f0),
                     io.register(0x0013_2024),
@@ -2807,14 +2825,14 @@ impl ClockHardware {
                     && (active_subp0 != gp104_mclk::SCOPE_TAG
                         || gp104_mclk::training_clean(|reg| io.register(reg).ok()))
             },
-            |(io, transport, _, packet_buf, _)| {
+            |(io, transport, _, packet_buf, _, _)| {
                 let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
                     packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
                 BoardGroups::set_fll_requests(io, transport, fll, baseline, false, packet)?;
                 io.note(0x4c47_01ae, 1);
                 Ok(())
             },
-            |(io, transport, _, packet_buf, _)| {
+            |(io, transport, _, packet_buf, _, _)| {
                 let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
                     packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
                 let duty = BoardGroups::set_verified_voltage(io, transport, vid, baseline.rail, packet, true)?;
@@ -3203,6 +3221,62 @@ impl ClockHardware {
     }
 
     #[inline(never)]
+    fn apply_gddr5x_timings_post_p0(&mut self, io: &mut PmuIo<'_, '_>) {
+        use gddr5x_timings::{apply_profile, Gddr5xTimingError, Gddr5xTimingProfile};
+        let target =
+            crate::adapter_start::effective_gddr5x_timing_profile(io.aperture.guard.pci_token());
+        if target == Gddr5xTimingProfile::Stock {
+            return;
+        }
+        match apply_profile(io, target) {
+            Ok(outcome) => {
+                crate::adapter_start::log_gddr5x_timing_outcome(&outcome);
+                io.note(0x4c47_0280, outcome.written_config3);
+                io.note(0x4c47_0281, outcome.written_config4);
+                self.gddr5x_p0_baseline = Some(outcome.snapshot);
+            }
+            Err(Gddr5xTimingError::RollbackFailed { baseline }) => {
+                io.note(0x4c47_0282, 0xdead);
+                self.gddr5x_p0_baseline = Some(baseline);
+            }
+            Err(err) => {
+                let code = match err {
+                    Gddr5xTimingError::UnsupportedSilicon { .. } => 1,
+                    Gddr5xTimingError::NotGddr5x { .. } => 2,
+                    Gddr5xTimingError::PriFault { .. } => 3,
+                    Gddr5xTimingError::UnsafeRefreshOrTrfc { .. } => 4,
+                    Gddr5xTimingError::OutOfBounds { .. } => 5,
+                    Gddr5xTimingError::ReadbackMismatch { .. } => 6,
+                    Gddr5xTimingError::Io(_) => 7,
+                    Gddr5xTimingError::RollbackFailed { .. } => 8,
+                };
+                io.note(0x4c47_0282, code);
+                self.gddr5x_p0_baseline = None;
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn restore_gddr5x_timings_pre_down(
+        io: &mut PmuIo<'_, '_>,
+        baseline: &mut Option<gddr5x_timings::Gddr5xTimingSnapshot>,
+    ) {
+        if let Some(snap) = *baseline {
+            match gddr5x_timings::restore_baseline(io, &snap) {
+                Ok(()) => {
+                    io.note(0x4c47_0283, snap.config3);
+                    io.note(0x4c47_0284, snap.config4);
+                    *baseline = None;
+                }
+                Err(_) => {
+                    io.note(0x4c47_0285, 0xdead);
+                    *baseline = Some(snap);
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
     fn raise_mclk_p0(
         &mut self,
         io: &mut PmuIo<'_, '_>,
@@ -3250,6 +3324,7 @@ impl ClockHardware {
             let res = Self::run_gp104_steps(io, transport, self.seq_buf.as_mut().ok_or(INVALID_STATE)?, steps);
             if res.is_ok() {
                 self.mclk_p0_active = true;
+                self.apply_gddr5x_timings_post_p0(io);
             } else if let Err(err) = res {
                 io.note(0x4c47_01df, err.0 | 0x0400_0000);
             }
@@ -3303,10 +3378,12 @@ impl ClockHardware {
             }
             Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_P0)?;
             Self::write_fbpa_050_all(io, true)?;
-            Self::log_mclk_snapshot(io, 0x0302);
             Ok(())
         })();
-        if let Err(err) = res {
+        if res.is_ok() {
+            self.apply_gddr5x_timings_post_p0(io);
+            Self::log_mclk_snapshot(io, 0x0302);
+        } else if let Err(err) = res {
             io.note(0x4c47_01df, err.0);
         }
         // Fail closed only when DRAM state may have changed: a refusal or read error before
@@ -3321,6 +3398,7 @@ impl ClockHardware {
         seq_buf: &mut ImageBuffer,
         active_subp0: u8,
         mclk_p0_active: &mut bool,
+        gddr5x_p0_baseline: &mut Option<gddr5x_timings::Gddr5xTimingSnapshot>,
     ) -> Result<(), NvStatus> {
         if transport.has_failed() {
             return Err(INVALID_STATE);
@@ -3328,6 +3406,7 @@ impl ClockHardware {
         if !*mclk_p0_active {
             return Ok(());
         }
+        Self::restore_gddr5x_timings_pre_down(io, gddr5x_p0_baseline);
         if active_subp0 == gp104_mclk::SCOPE_TAG {
             let down = match gp104_mclk::board_for(io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?) {
                 Some(board) => board.down,
@@ -3401,6 +3480,7 @@ impl ClockHardware {
             self.seq_buf.as_mut().ok_or(INVALID_STATE)?,
             self.mclk_active_subp0,
             &mut self.mclk_p0_active,
+            &mut self.gddr5x_p0_baseline,
         );
         if res.is_err() {
             self.mclk_restore_failed = true;
