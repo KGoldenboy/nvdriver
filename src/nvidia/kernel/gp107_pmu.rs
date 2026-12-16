@@ -1674,6 +1674,7 @@ impl Session {
             let pci = io.aperture.guard.pci_token();
             if clock.is_ok() {
                 crate::rmapi_node::gp10x_publish_vid_calibration(pci, vid_period, vid_base_uv, vid_scale_uv);
+                crate::rmapi_node::gp10x_publish_pstate(pci, 8);
             } else {
                 crate::rmapi_node::gp10x_clear_vid_calibration(pci);
             }
@@ -2107,6 +2108,9 @@ impl ClockHardware {
             }
         }
         io.note(0x4c47_01b3, self.peak.clocks.gpc_khz);
+        if self.gp102 {
+            crate::rmapi_node::gp10x_publish_pstate(io.aperture.guard.pci_token(), 0);
+        }
         Ok(())
     }
 
@@ -2236,6 +2240,7 @@ impl ClockHardware {
         if res.is_ok() {
             let (io_ref, transport_ref, _, _, _) = ctx;
             self.current = self.baseline;
+            crate::rmapi_node::gp10x_publish_pstate(pci, 8);
             if let Some(b3) = self.boost3.as_mut() {
                 let idle_mw = if !transport_ref.has_failed() {
                     Session::query_pmgr_power_mw(

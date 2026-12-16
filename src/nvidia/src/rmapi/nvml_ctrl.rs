@@ -1050,6 +1050,21 @@ pub const fn pwr_limits_for_arch(arch: [u32; 3]) -> PwrLimits {
     }
 }
 
+/// Returns the power policy envelope for `[arch, imp, rev]`, honoring a VBIOS-rated cap when present.
+pub const fn pwr_limits_for_gpu(arch: [u32; 3], vbios_rated_mw: u32) -> PwrLimits {
+    if is_gv11b_arch(arch) {
+        GV11B_PWR_LIMITS
+    } else if vbios_rated_mw != 0 {
+        PwrLimits {
+            min_mw: vbios_rated_mw / 2,
+            default_mw: vbios_rated_mw,
+            max_mw: vbios_rated_mw.saturating_mul(120) / 100,
+        }
+    } else {
+        pwr_limits_for_arch(arch)
+    }
+}
+
 /// Architecture-aware `0x2080a618` (`NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_INFO`, 8620 bytes).
 #[inline(never)]
 pub fn pmgr_pwr_policy_info_for_limits(limits: PwrLimits, params: &mut [u8]) -> NvStatus {
@@ -2035,5 +2050,22 @@ mod tests {
         assert!(is_gv11b_arch([0x150, 0xb, 0]));
         assert!(!is_gv11b_arch([0x150, 0x0, 0]));
         assert!(!is_gv11b_arch([0x140, 0xb, 0]));
+    }
+
+    #[test]
+    fn gpu_power_limits_honor_vbios_rated_cap_when_known() {
+        assert_eq!(
+            pwr_limits_for_gpu([0x130, 4, 0xa1], 180_000),
+            PwrLimits {
+                min_mw: 90_000,
+                default_mw: 180_000,
+                max_mw: 216_000,
+            }
+        );
+        assert_eq!(pwr_limits_for_gpu([0x130, 4, 0xa1], 0), GV100_PWR_LIMITS);
+        assert_eq!(
+            pwr_limits_for_gpu([0x150, 0xb, 0xa2], 180_000),
+            GV11B_PWR_LIMITS
+        );
     }
 }

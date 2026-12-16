@@ -2102,6 +2102,66 @@ pub(crate) fn gp10x_publish_power_volt(
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn gp10x_publish_pstate(pci: *mut core::ffi::c_void, pstate: u8) {
+    #[cfg(not(test))]
+    unsafe {
+        unsafe extern "C" {
+            fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+        }
+        if !pci.is_null() {
+            let gpu_id = nv_rs_pci_gpu_id(pci);
+            if gpu_id != u32::MAX {
+                GP10X_TELEMETRY.publish_pstate(gpu_id, pstate);
+            }
+        }
+    }
+    #[cfg(test)]
+    {
+        let _ = (pci, pstate);
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn sync_gp10x_power_cap(f: &mut nv_rs_core::rmapi::gpu::GpuFacts, cap_mw: u32) {
+    if cap_mw != 0 {
+        let arch_default_mw =
+            nv_rs_core::rmapi::nvml_ctrl::pwr_limits_for_arch(f.arch()).default_mw;
+        if f.vbios_power_cap_mw == 0 && f.power_limit_mw == arch_default_mw {
+            f.power_limit_mw = cap_mw;
+        }
+        f.vbios_power_cap_mw = cap_mw;
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn sync_gp10x_power_cap_for_escape(
+    node: &mut Node,
+    escape: u32,
+    top: &[u8],
+    params_slice: &[u8],
+) {
+    if escape == 0x2a && top.len() >= 32 {
+        let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+        if matches!(
+            cmd,
+            0x2080_a618 | 0x2080_a61a | 0x2080_a61d | 0x2080_a61f | 0x2080_e61e
+        ) {
+            if let Some(gid) = node.escape_target_gpu_id(escape, top, params_slice) {
+                let cap_mw = GP10X_TELEMETRY.snapshot(gid).power_cap_mw;
+                if cap_mw != 0 {
+                    if let Some(f) = node.gpus.facts_mut(gid) {
+                        sync_gp10x_power_cap(f, cap_mw);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Refreshes live per-GPU temperature, NAFLL clocks, HBM2 MCLK, hardware GPU/memory
 /// utilization, rail voltage, and hardware board power draw into `GpuFacts`.
 #[cfg(not(nv_rs_edu_guest))]
@@ -2215,7 +2275,9 @@ pub(crate) unsafe fn update_live_telemetry(
             }
         }
         let cached = if boost3_scope {
-            GP10X_TELEMETRY.snapshot(gpu_id)
+            let snap = GP10X_TELEMETRY.snapshot(gpu_id);
+            sync_gp10x_power_cap(f, snap.power_cap_mw);
+            snap
         } else {
             nv_rs_core::gpu::gp10x_boost3::Gp10xTelemetrySnapshot::default()
         };
@@ -2286,6 +2348,10 @@ pub(crate) unsafe fn update_live_telemetry(
                 );
                 fn nv_rs_hwmon_update_pwm(gpu_id: u32, pwm: i32);
                 fn nv_rs_hwmon_update_gp10x_telemetry(gpu_id: u32, power_mw: u32, volt_uv: u32, gpc_mhz: u32);
+                fn nv_rs_hwmon_update_sample(
+                    gpu_id: u32,
+                    sample: *const nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
+                );
             }
             nv_rs_hwmon_update(
                 gpu_id,
@@ -2299,6 +2365,23 @@ pub(crate) unsafe fn update_live_telemetry(
             );
             if boost3_scope {
                 nv_rs_hwmon_update_gp10x_telemetry(gpu_id, f.live_power_mw, f.live_volt_uv, f.live_gpc_khz / 1000);
+                let live_pstate = if cached.pstate != u8::MAX {
+                    Some(u32::from(cached.pstate))
+                } else if f.live_mclk_khz >= 3_500_000 {
+                    Some(0)
+                } else if (700_000..=1_000_000).contains(&f.live_mclk_khz) {
+                    Some(5)
+                } else if (200_000..=450_000).contains(&f.live_mclk_khz) {
+                    Some(8)
+                } else {
+                    None
+                };
+                if let Some(ps) = live_pstate {
+                    let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::default();
+                    sample.valid_mask = nv_rs_core::gpu::hwmon_telemetry::VALID_PSTATE;
+                    sample.pstate = ps;
+                    nv_rs_hwmon_update_sample(gpu_id, &sample);
+                }
             }
             nv_rs_hwmon_update_pwm(gpu_id, fan_pwm.map_or(-1, i32::from));
         }
@@ -4285,6 +4368,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                 local_interleave_req = Some((eff_level, orig));
             }
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        sync_gp10x_power_cap_for_escape(&mut *node, escape, top, block(params, params_length));
         #[cfg(not(nv_rs_edu_guest))]
         let value = (&mut *node).execute_full_with_file_owner(
             &mut KernelOs,

@@ -256,9 +256,10 @@ pub fn refmpll_khz(coeff: u32, sdm: u32) -> Option<u32> {
     if m == 0 || pl == 0 || n == 0 {
         return None;
     }
+    // Pascal REFMPLL (`EN_SDM=1`): effective N = N + 0.5 + SDM_DIN / 8192 (`0x132034[15:0]`).
     let fn_raw = (sdm & 0xffff) as i16 as i64;
-    let num = 27_000i64.checked_mul((n as i64) * 4096 + fn_raw)?;
-    let den = (m * pl * 4096) as i64;
+    let num = 27_000i64.checked_mul((n as i64) * 8192 + 4096 + fn_raw)?;
+    let den = (m * pl * 8192) as i64;
     if num <= 0 || den <= 0 {
         return None;
     }
@@ -1480,6 +1481,23 @@ mod tests {
         assert_eq!(
             mclk_khz(2, 0x0005_3201, 0x0e5f_1000, 0x0001_1401),
             Some(5_508_000)
+        );
+        // GTX 1080 true P0 (5005.8 MHz), CUDA P2 (4513.5 MHz), and GTX 1070 Ti P0/P2 bundles.
+        assert_eq!(
+            mclk_khz(2, 0x0005_3301, 0xfcb5_0000, 0x0001_1201),
+            Some(5_005_800)
+        );
+        assert_eq!(
+            mclk_khz(2, 0x0006_3a01, 0x0c3a_1000, 0x0001_1101),
+            Some(4_513_500)
+        );
+        assert_eq!(
+            mclk_khz(2, 0x0005_3401, 0x0938_1000, 0x0001_0e01),
+            Some(4_006_800)
+        );
+        assert_eq!(
+            mclk_khz(2, 0x0005_3501, 0x0e67_1555, 0x0001_0d01),
+            Some(3_802_487)
         );
         assert_eq!(mclk_khz(0, 0x0004_3b01, 0x0667_1000, 0x0001_1401), None);
         assert_eq!(refmpll_khz(0, 0), None);

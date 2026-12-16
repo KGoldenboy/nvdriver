@@ -38,7 +38,7 @@ use super::{
     hbm_clock::parse_bdf_clock_override_bytes,
     rom_bit,
 };
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use nv_rs_abi::NvStatus;
 
 pub const UNIT_CLK: u8 = 0x0d;
@@ -277,20 +277,39 @@ pub fn select_and_consume_inject(
 
 pub const MAX_GP10X_TELEMETRY_GPUS: usize = 32;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Gp10xTelemetrySnapshot {
     pub power_mw: u32,
+    pub power_cap_mw: u32,
     pub volt_uv: u32,
+    pub pstate: u8,
     pub boost3_active: bool,
     pub vid_period: u32,
     pub vid_base_uv: u32,
     pub vid_scale_uv: u32,
 }
 
+impl Default for Gp10xTelemetrySnapshot {
+    fn default() -> Self {
+        Self {
+            power_mw: 0,
+            power_cap_mw: 0,
+            volt_uv: 0,
+            pstate: u8::MAX,
+            boost3_active: false,
+            vid_period: 0,
+            vid_base_uv: 0,
+            vid_scale_uv: 0,
+        }
+    }
+}
+
 struct Gp10xTelemetrySlot {
     gpu_id: AtomicU32,
     power_mw: AtomicU32,
+    power_cap_mw: AtomicU32,
     volt_uv: AtomicU32,
+    pstate: AtomicU8,
     boost3_active: AtomicBool,
     vid_period: AtomicU32,
     vid_base_uv: AtomicU32,
@@ -302,7 +321,9 @@ impl Gp10xTelemetrySlot {
         Self {
             gpu_id: AtomicU32::new(u32::MAX),
             power_mw: AtomicU32::new(0),
+            power_cap_mw: AtomicU32::new(0),
             volt_uv: AtomicU32::new(0),
+            pstate: AtomicU8::new(u8::MAX),
             boost3_active: AtomicBool::new(false),
             vid_period: AtomicU32::new(0),
             vid_base_uv: AtomicU32::new(0),
@@ -391,8 +412,17 @@ impl Gp10xTelemetryTable {
         slot.power_mw.store(power_mw, Ordering::Relaxed);
         slot.volt_uv.store(volt_uv, Ordering::Relaxed);
         if power_cap_mw != 0 {
+            slot.power_cap_mw.store(power_cap_mw, Ordering::Relaxed);
             slot.boost3_active.store(true, Ordering::Release);
         }
+        true
+    }
+
+    pub fn publish_pstate(&self, gpu_id: u32, pstate: u8) -> bool {
+        let Some(slot) = self.find_or_claim(gpu_id) else {
+            return false;
+        };
+        slot.pstate.store(pstate, Ordering::Release);
         true
     }
 
@@ -402,7 +432,9 @@ impl Gp10xTelemetryTable {
         };
         slot.vid_period.store(0, Ordering::Release);
         slot.power_mw.store(0, Ordering::Relaxed);
+        slot.power_cap_mw.store(0, Ordering::Relaxed);
         slot.volt_uv.store(0, Ordering::Relaxed);
+        slot.pstate.store(u8::MAX, Ordering::Release);
         slot.boost3_active.store(false, Ordering::Release);
     }
 
@@ -425,7 +457,9 @@ impl Gp10xTelemetryTable {
         };
         Gp10xTelemetrySnapshot {
             power_mw: slot.power_mw.load(Ordering::Relaxed),
+            power_cap_mw: slot.power_cap_mw.load(Ordering::Relaxed),
             volt_uv: slot.volt_uv.load(Ordering::Relaxed),
+            pstate: slot.pstate.load(Ordering::Acquire),
             boost3_active: slot.boost3_active.load(Ordering::Acquire),
             vid_period,
             vid_base_uv,
@@ -2552,7 +2586,9 @@ mod tests {
             s0,
             Gp10xTelemetrySnapshot {
                 power_mw: 248_000,
+                power_cap_mw: 250_000,
                 volt_uv: 1_062_500,
+                pstate: u8::MAX,
                 boost3_active: true,
                 vid_period: 113,
                 vid_base_uv: 450_000,
@@ -2563,7 +2599,9 @@ mod tests {
             s1,
             Gp10xTelemetrySnapshot {
                 power_mw: 95_000,
+                power_cap_mw: 0,
                 volt_uv: 843_750,
+                pstate: u8::MAX,
                 boost3_active: false,
                 vid_period: 120,
                 vid_base_uv: 500_000,
@@ -2743,5 +2781,30 @@ mod tests {
         assert!(!therm1.p0_denied());
         assert!(gov0.is_latched());
         assert!(!gov1.is_latched());
+    }
+
+    #[test]
+    fn telemetry_table_tracks_power_cap_and_pstate_across_publish_and_clear() {
+        let tbl = Gp10xTelemetryTable::new();
+        assert_eq!(tbl.snapshot(42).power_cap_mw, 0);
+        assert_eq!(tbl.snapshot(42).pstate, u8::MAX);
+
+        assert!(tbl.publish_power_volt(42, 1_050_000, 75_000, 180_000));
+        assert!(tbl.publish_pstate(42, 8));
+        let s1 = tbl.snapshot(42);
+        assert_eq!(s1.power_cap_mw, 180_000);
+        assert_eq!(s1.power_mw, 75_000);
+        assert_eq!(s1.volt_uv, 1_050_000);
+        assert_eq!(s1.pstate, 8);
+        assert!(s1.boost3_active);
+
+        assert!(tbl.publish_pstate(42, 0));
+        assert_eq!(tbl.snapshot(42).pstate, 0);
+
+        tbl.clear(42);
+        let s2 = tbl.snapshot(42);
+        assert_eq!(s2.power_cap_mw, 0);
+        assert_eq!(s2.pstate, u8::MAX);
+        assert!(!s2.boost3_active);
     }
 }
