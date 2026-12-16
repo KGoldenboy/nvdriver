@@ -141,7 +141,8 @@ pub const BOOST3_MAX_SESSION_FAILURES: u32 = 5;
 /// Consecutive valid samples required to resume boosting after a transient failure.
 pub const BOOST3_RECOVERY_GOOD_SAMPLES: u32 = 2;
 
-pub const MAX_LADDER_POINTS: usize = 48;
+pub const MAX_LADDER_POINTS: usize = 64;
+const MAX_SUB_RATED_POINTS: usize = 32;
 
 const BIT_P_ICCSENSE_PTR: usize = 0x28;
 const BIT_P_POWER_POLICY_PTR: usize = 0x2c;
@@ -1150,10 +1151,11 @@ pub fn parse_pmgr_channel_status_mw(cfg: Ina3221Config, status: &[u8]) -> Option
     }
 }
 
-/// Sorted ladder of PMU-evaluated Boost 3.0 operating points, anchored at entry 0 = rated boost.
+/// Sorted ladder of PMU-evaluated Boost 3.0 operating points, anchored at `rated_idx`.
 pub struct Boost3Ladder {
     points: [OperatingPoint; MAX_LADDER_POINTS],
     len: usize,
+    rated_idx: usize,
 }
 
 impl Boost3Ladder {
@@ -1172,6 +1174,7 @@ impl Boost3Ladder {
         Self {
             points: [zero_point; MAX_LADDER_POINTS],
             len: 0,
+            rated_idx: 0,
         }
     }
 
@@ -1181,6 +1184,10 @@ impl Boost3Ladder {
 
     pub const fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    pub const fn rated_idx(&self) -> usize {
+        self.rated_idx
     }
 
     pub fn get(&self, idx: usize) -> Option<OperatingPoint> {
@@ -1194,8 +1201,8 @@ impl Boost3Ladder {
     /// Highest ladder index whose target voltage is `<= min(vrel_uv, MAX_BOOST3_VOLTAGE_UV)`.
     pub fn cap_index_for_voltage(&self, vrel_uv: u32) -> usize {
         let limit = vrel_uv.min(MAX_BOOST3_VOLTAGE_UV);
-        let mut best = 0usize;
-        for (idx, pt) in self.points.iter().enumerate().take(self.len).skip(1) {
+        let mut best = self.rated_idx.min(self.len.saturating_sub(1));
+        for (idx, pt) in self.points.iter().enumerate().take(self.len).skip(best + 1) {
             if pt.rail.target_uv <= limit {
                 best = idx;
             } else {
@@ -1205,12 +1212,7 @@ impl Boost3Ladder {
         best
     }
 
-    /// Populate ladder in-place from the live PMU-evaluated `CLK class 0x05` status surface.
-    ///
-    /// Entry 0 is always `rated_peak` (e.g. 1582 MHz SM @ 843.75 mV). Higher entries are taken
-    /// strictly from PMU-evaluated VF points shifted by `factory_delta_khz` (when present in
-    /// VBIOS BIT `P` +0x98), clamped to `min(pstate0.gpc.max_mhz + delta, MAX_BOOST3_GPC2_MHZ)`
-    /// and `<= min(vrel_uv, MAX_BOOST3_VOLTAGE_UV)`.
+    /// Populate ladder in-place from `rated_peak` upward (legacy boost-only mode).
     #[inline(never)]
     pub fn populate_from_curve(
         &mut self,
@@ -1220,6 +1222,52 @@ impl Boost3Ladder {
         rated_peak: OperatingPoint,
         factory_delta_khz: i32,
         vrel_uv: u32,
+    ) -> Result<usize, NvStatus> {
+        self.populate_from_curve_inner(
+            rom,
+            fll,
+            status,
+            rated_peak,
+            factory_delta_khz,
+            vrel_uv,
+            false,
+        )
+    }
+
+    /// Populate ladder in-place including sub-rated V/F rungs (`>= min_uv`, `< rated_peak`)
+    /// so lowered `-pl` caps can step below `rated_peak`.
+    #[inline(never)]
+    pub fn populate_from_curve_with_sub_rated(
+        &mut self,
+        rom: &[u8],
+        fll: &[u8],
+        status: &[u8],
+        rated_peak: OperatingPoint,
+        factory_delta_khz: i32,
+        vrel_uv: u32,
+    ) -> Result<usize, NvStatus> {
+        self.populate_from_curve_inner(
+            rom,
+            fll,
+            status,
+            rated_peak,
+            factory_delta_khz,
+            vrel_uv,
+            true,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn populate_from_curve_inner(
+        &mut self,
+        rom: &[u8],
+        fll: &[u8],
+        status: &[u8],
+        rated_peak: OperatingPoint,
+        factory_delta_khz: i32,
+        vrel_uv: u32,
+        include_sub_rated: bool,
     ) -> Result<usize, NvStatus> {
         let pstates = ClockPstates::from_rom(rom)?;
         let active = pstates.state_by_id(0).ok_or(NvStatus::NOT_SUPPORTED)?;
@@ -1233,6 +1281,7 @@ impl Boost3Ladder {
             .ok_or(NvStatus::NOT_SUPPORTED)?;
 
         let delta_mhz = u16::try_from(factory_delta_khz / 1000).unwrap_or(0);
+        let min_gpc_mhz = u32::from(active.clocks[usize::from(GPC_DOMAIN)].min_mhz);
         let max_gpc_mhz = active.clocks[usize::from(GPC_DOMAIN)]
             .max_mhz
             .saturating_add(delta_mhz)
@@ -1240,8 +1289,80 @@ impl Boost3Ladder {
         let max_uv = vrel_uv.min(MAX_BOOST3_VOLTAGE_UV);
         let min_uv = rated_peak.rail.minimum_uv;
 
-        self.points[0] = rated_peak;
-        self.len = 1;
+        self.len = 0;
+        self.rated_idx = 0;
+
+        if include_sub_rated {
+            programs.visit_vf_programs(&domains, LUT_POINTS, |program| {
+                if !(first_prog..=last_prog).contains(&program.program_index) {
+                    return Ok(());
+                }
+                let xbar_ratio = programs
+                    .slave_ratio(program.program_index, XBAR_DOMAIN)
+                    .ok_or(NvStatus::NOT_SUPPORTED)?;
+                let sys_ratio = programs
+                    .slave_ratio(program.program_index, SYS_DOMAIN)
+                    .ok_or(NvStatus::NOT_SUPPORTED)?;
+                for index in program.first..=program.last {
+                    let pt = evaluated_point(status, usize::from(index))?;
+                    if pt.voltage_uv < min_uv || pt.voltage_uv > rated_peak.rail.target_uv {
+                        continue;
+                    }
+                    let rounded_gpc_mhz = gpc_scale.round_down(pt.frequency_mhz);
+                    let gpc_khz = rounded_gpc_mhz.saturating_mul(1000);
+                    if rounded_gpc_mhz < min_gpc_mhz || gpc_khz >= rated_peak.clocks.gpc_khz {
+                        continue;
+                    }
+                    if self.len > 0
+                        && (gpc_khz <= self.points[self.len - 1].clocks.gpc_khz
+                            || pt.voltage_uv < self.points[self.len - 1].rail.target_uv)
+                    {
+                        continue;
+                    }
+                    if self.len >= MAX_SUB_RATED_POINTS {
+                        break;
+                    }
+                    let Ok(rounded_u16) = u16::try_from(rounded_gpc_mhz) else {
+                        continue;
+                    };
+                    let Ok(xbar_khz) = slave_frequency(
+                        fll,
+                        XBAR2CLK,
+                        rounded_u16,
+                        xbar_ratio,
+                        active.clocks[usize::from(XBAR_DOMAIN)],
+                    ) else {
+                        continue;
+                    };
+                    let Ok(sys_khz) = slave_frequency(
+                        fll,
+                        SYS2CLK,
+                        rounded_u16,
+                        sys_ratio,
+                        active.clocks[usize::from(SYS_DOMAIN)],
+                    ) else {
+                        continue;
+                    };
+                    self.points[self.len] = OperatingPoint {
+                        clocks: FllClocks {
+                            gpc_khz,
+                            xbar_khz,
+                            sys_khz,
+                        },
+                        rail: LogicRail {
+                            target_uv: pt.voltage_uv,
+                            minimum_uv: min_uv,
+                        },
+                    };
+                    self.len += 1;
+                }
+                Ok(())
+            })?;
+        }
+
+        self.rated_idx = self.len;
+        self.points[self.len] = rated_peak;
+        self.len += 1;
 
         programs.visit_vf_programs(&domains, LUT_POINTS, |program| {
             if !(first_prog..=last_prog).contains(&program.program_index) {
@@ -1349,12 +1470,37 @@ impl Boost3Governor {
     }
 
     pub fn reset(&mut self) {
-        self.current_idx = 0;
+        self.reset_to(0);
+    }
+
+    pub fn reset_to(&mut self, idx: usize) {
+        self.current_idx = idx;
         self.consecutive_failures = 0;
         self.session_failures = 0;
         self.good_since_failure = 0;
         self.in_recovery = false;
         self.latched_rated = false;
+    }
+
+    /// Re-anchor `current_idx` to the ladder entry whose `gpc_khz` is closest to `gpc_khz`.
+    pub fn sync_index_for_clock(&mut self, gpc_khz: u32, ladder: &Boost3Ladder) {
+        let len = ladder.len();
+        if len == 0 {
+            self.current_idx = 0;
+            return;
+        }
+        let mut best_idx = ladder.rated_idx().min(len - 1);
+        let mut best_diff = u32::MAX;
+        for idx in 0..len {
+            if let Some(pt) = ladder.get(idx) {
+                let diff = pt.clocks.gpc_khz.abs_diff(gpc_khz);
+                if diff < best_diff {
+                    best_diff = diff;
+                    best_idx = idx;
+                }
+            }
+        }
+        self.current_idx = best_idx;
     }
 
     /// Record a clock/voltage transition RPC error and latch the current context at rated.
@@ -1367,23 +1513,28 @@ impl Boost3Governor {
         self.latched_rated = true;
     }
 
-    /// Advance one Boost 3.0 tick with explicit fail-closed fault tracking and bounded recovery.
+    /// Advance one Boost 3.0 tick with explicit rated/floor indices, fail-closed fault tracking,
+    /// and bounded recovery.
     #[allow(clippy::too_many_arguments)]
-    pub fn step_checked(
+    pub fn step_checked_with_floor(
         &mut self,
         temp_c: Option<u32>,
         power_mw: Option<u32>,
         fault: Boost3FaultKind,
         ladder_len: usize,
+        rated_idx: usize,
+        floor_idx: usize,
         cap_idx: usize,
         rated_power_mw: u32,
         thermal_target_c: u32,
         thermal_denied: bool,
     ) -> Boost3StepOutcome {
+        let rated = rated_idx.min(ladder_len.saturating_sub(1));
+        let floor = floor_idx.min(rated);
         if ladder_len <= 1 || thermal_denied {
-            self.current_idx = 0;
+            self.current_idx = rated;
             return Boost3StepOutcome {
-                target_idx: 0,
+                target_idx: rated,
                 fail_closed: thermal_denied,
                 latched: self.latched_rated,
                 newly_latched: false,
@@ -1391,9 +1542,9 @@ impl Boost3Governor {
             };
         }
         if self.latched_rated {
-            self.current_idx = 0;
+            self.current_idx = rated;
             return Boost3StepOutcome {
-                target_idx: 0,
+                target_idx: rated,
                 fail_closed: true,
                 latched: true,
                 newly_latched: false,
@@ -1402,7 +1553,7 @@ impl Boost3Governor {
         }
         let has_fault = fault != Boost3FaultKind::None || temp_c.is_none() || power_mw.is_none();
         if has_fault {
-            self.current_idx = 0;
+            self.current_idx = rated;
             self.consecutive_failures = self.consecutive_failures.saturating_add(1);
             self.session_failures = self.session_failures.saturating_add(1);
             self.good_since_failure = 0;
@@ -1414,7 +1565,7 @@ impl Boost3Governor {
                 self.latched_rated = true;
             }
             return Boost3StepOutcome {
-                target_idx: 0,
+                target_idx: rated,
                 fail_closed: true,
                 latched: self.latched_rated,
                 newly_latched,
@@ -1423,9 +1574,9 @@ impl Boost3Governor {
         }
 
         let (Some(temp_c), Some(power_mw)) = (temp_c, power_mw) else {
-            self.current_idx = 0;
+            self.current_idx = rated;
             return Boost3StepOutcome {
-                target_idx: 0,
+                target_idx: rated,
                 fail_closed: true,
                 latched: self.latched_rated,
                 newly_latched: false,
@@ -1438,9 +1589,9 @@ impl Boost3Governor {
         if self.in_recovery {
             self.good_since_failure = self.good_since_failure.saturating_add(1);
             if self.good_since_failure < BOOST3_RECOVERY_GOOD_SAMPLES {
-                self.current_idx = 0;
+                self.current_idx = rated;
                 return Boost3StepOutcome {
-                    target_idx: 0,
+                    target_idx: rated,
                     fail_closed: false,
                     latched: false,
                     newly_latched: false,
@@ -1454,23 +1605,38 @@ impl Boost3Governor {
         let cap = cap_idx.min(ladder_len - 1);
         let cur = self.current_idx.min(ladder_len - 1);
 
-        // Emergency power overshoot (> +25 W above rated TDP): drop straight to rated boost.
+        // Emergency power overshoot (> +25 W above cap): drop straight to `rated` when boosted,
+        // or shed sub-rated rungs aggressively when already enforcing a lowered power cap.
         let next = if power_mw > rated_power_mw.saturating_add(25_000) {
-            0
+            if cur > rated {
+                rated
+            } else {
+                let over_mw = power_mw - rated_power_mw;
+                let drop_bins = ((over_mw / 6_000) as usize).clamp(2, 6);
+                cur.saturating_sub(drop_bins).max(floor).min(cap)
+            }
         } else if power_mw > rated_power_mw {
             let over_mw = power_mw - rated_power_mw;
             let drop_bins = ((over_mw / 8_000) as usize).clamp(1, 6);
-            cur.saturating_sub(drop_bins).min(cap)
+            cur.saturating_sub(drop_bins).max(floor).min(cap)
         } else if temp_c >= thermal_target_c {
-            cur.saturating_sub(2).min(cap)
+            cur.saturating_sub(2).max(floor).min(cap)
         } else if cur > cap {
             cap
+        } else if cur < floor {
+            floor.min(cap)
         } else if power_mw <= rated_power_mw.saturating_sub(12_000)
             && temp_c <= thermal_target_c.saturating_sub(2)
             && cur < cap
         {
             let headroom = rated_power_mw - power_mw;
-            let step_up = if headroom >= 80_000 {
+            let step_up = if floor < rated {
+                if headroom >= 35_000 {
+                    2
+                } else {
+                    1
+                }
+            } else if headroom >= 80_000 {
                 6
             } else if headroom >= 35_000 {
                 2
@@ -1490,6 +1656,33 @@ impl Boost3Governor {
             newly_latched: false,
             recovered,
         }
+    }
+
+    /// Advance one Boost 3.0 tick with explicit fail-closed fault tracking and bounded recovery.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_checked(
+        &mut self,
+        temp_c: Option<u32>,
+        power_mw: Option<u32>,
+        fault: Boost3FaultKind,
+        ladder_len: usize,
+        cap_idx: usize,
+        rated_power_mw: u32,
+        thermal_target_c: u32,
+        thermal_denied: bool,
+    ) -> Boost3StepOutcome {
+        self.step_checked_with_floor(
+            temp_c,
+            power_mw,
+            fault,
+            ladder_len,
+            0,
+            0,
+            cap_idx,
+            rated_power_mw,
+            thermal_target_c,
+            thermal_denied,
+        )
     }
 
     /// Advance one Boost 3.0 tick and return the target ladder index (`0` = rated boost).
@@ -2257,8 +2450,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ladder_applies_factory_delta_and_enforces_voltage_clock_caps() {
+    fn make_synthetic_clock_rom() -> (
+        std::vec::Vec<u8>,
+        std::vec::Vec<u8>,
+        std::vec::Vec<u8>,
+        OperatingPoint,
+    ) {
         // Minimal ROM with PState 5.0 (P8 + P0 max GPC2=3822, XBAR=3695, SYS=3417),
         // VPState 2.0, ClockDomains, ClockPrograms (prog 0 = GPC FLL with XBAR 97% / SYS 90%).
         let mut rom = std::vec![0u8; 0x1000];
@@ -2397,6 +2594,12 @@ mod tests {
                 minimum_uv: 781_250,
             },
         };
+        (rom, fll_group, status, rated)
+    }
+
+    #[test]
+    fn ladder_applies_factory_delta_and_enforces_voltage_clock_caps() {
+        let (rom, fll_group, status, rated) = make_synthetic_clock_rom();
         let mut ladder = Boost3Ladder::empty();
         // Ask with huge vrel_uv (1.2V) -> must still clamp strictly at MAX_BOOST3_VOLTAGE_UV!
         let n = ladder
@@ -2900,5 +3103,106 @@ mod tests {
         );
         assert!(!o_emerg.fail_closed);
         assert_eq!(o_emerg.target_idx, 0);
+    }
+
+    #[test]
+    fn ladder_with_sub_rated_includes_lower_vf_points_above_min_uv() {
+        let (rom, fll_group, status, rated) = make_synthetic_clock_rom();
+        let mut ladder = Boost3Ladder::empty();
+        let n = ladder
+            .populate_from_curve_with_sub_rated(
+                &rom, &fll_group, &status, rated, 152_000, 1_200_000,
+            )
+            .unwrap();
+        let ridx = ladder.rated_idx();
+        assert!(ridx > 0);
+        assert!(n > ridx + 1);
+        assert_eq!(ladder.get(ridx), Some(rated));
+
+        for i in 0..ridx {
+            let pt = ladder.get(i).unwrap();
+            assert!(pt.rail.target_uv >= rated.rail.minimum_uv);
+            assert!(pt.rail.target_uv <= rated.rail.target_uv);
+            assert!(pt.clocks.gpc_khz < rated.clocks.gpc_khz);
+        }
+        for i in 1..n {
+            assert!(
+                ladder.get(i).unwrap().clocks.gpc_khz > ladder.get(i - 1).unwrap().clocks.gpc_khz
+            );
+        }
+        assert_eq!(ladder.cap_index_for_voltage(850_000), ridx);
+        assert_eq!(ladder.cap_index_for_voltage(MAX_BOOST3_VOLTAGE_UV), n - 1);
+    }
+
+    #[test]
+    fn governor_with_sub_rated_floor_holds_130w_and_restores_at_180w() {
+        let len = 24usize;
+        let rated_idx = 6usize;
+        let cap_idx = 23usize;
+        let mut gov = Boost3Governor::new();
+        gov.reset_to(rated_idx);
+
+        // Under -pl 130 (floor_idx = 0) and 155 W load: steps cleanly below rated_idx.
+        let o1 = gov.step_checked_with_floor(
+            Some(58),
+            Some(155_000),
+            Boost3FaultKind::None,
+            len,
+            rated_idx,
+            0,
+            cap_idx,
+            130_000,
+            83,
+            false,
+        );
+        assert!(!o1.fail_closed);
+        assert!(o1.target_idx < rated_idx);
+
+        // Hold steady in deadband (125 W).
+        let held_idx = o1.target_idx;
+        let o2 = gov.step_checked_with_floor(
+            Some(60),
+            Some(125_000),
+            Boost3FaultKind::None,
+            len,
+            rated_idx,
+            0,
+            cap_idx,
+            130_000,
+            83,
+            false,
+        );
+        assert_eq!(o2.target_idx, held_idx);
+
+        // User raises cap back to 180 W (floor_idx = rated_idx): immediately restores >= rated_idx.
+        let o3 = gov.step_checked_with_floor(
+            Some(60),
+            Some(125_000),
+            Boost3FaultKind::None,
+            len,
+            rated_idx,
+            rated_idx,
+            cap_idx,
+            180_000,
+            83,
+            false,
+        );
+        assert!(o3.target_idx >= rated_idx);
+
+        // Faults always fall back to rated_idx, never sub-rated.
+        let o_fault = gov.step_checked_with_floor(
+            Some(60),
+            None,
+            Boost3FaultKind::PowerRpcError,
+            len,
+            rated_idx,
+            0,
+            cap_idx,
+            130_000,
+            83,
+            false,
+        );
+        assert!(o_fault.fail_closed);
+        assert_eq!(o_fault.target_idx, rated_idx);
     }
 }

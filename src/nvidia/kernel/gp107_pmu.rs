@@ -1580,7 +1580,7 @@ impl Session {
                 .map_err(|_| NvStatus::INSUFFICIENT_RESOURCES)?;
         let ladder =
             unsafe { &mut *ladder_buf.ptr.as_ptr().cast::<gp10x_boost3::Boost3Ladder>() };
-        let count = match ladder.populate_from_curve(
+        let count = match ladder.populate_from_curve_with_sub_rated(
             tables.rom,
             tables.fll,
             status.bytes(),
@@ -1588,13 +1588,14 @@ impl Session {
             cfg.factory_delta_khz,
             vrel_uv,
         ) {
-            Ok(n) if n >= 2 => n,
+            Ok(n) if n > ladder.rated_idx() + 1 => n,
             _ => {
                 io.note(0x4c47_0260, gp10x_boost3::Boost3Refusal::LadderBuild as u32);
                 let _ = Self::unload_pmgr_power(io, transport);
                 return Ok(None);
             }
         };
+        io.note(0x4c47_0267, ladder.rated_idx() as u32);
         io.note(0x4c47_0263, count as u32);
         if let Some(top) = ladder.get(count - 1) {
             io.note(0x4c47_0264, top.clocks.gpc_khz);
@@ -2107,7 +2108,8 @@ impl ClockHardware {
         if let Some(b3) = self.boost3.as_mut() {
             if !b3.faulted {
                 b3.rated_point = self.peak;
-                b3.gov.reset();
+                let ridx = b3.ladder().rated_idx();
+                b3.gov.reset_to(ridx);
                 b3.inject_transition_56 = false;
                 b3.last_step_ns = 0;
                 b3.last_refresh_ns = io.clock.monotonic_ns();
@@ -2203,7 +2205,8 @@ impl ClockHardware {
         unsafe { nv_rs_runtime_set_fast_tick(io.aperture.guard.pci_token(), false) };
         self.thermal_guard.reset_context();
         if let Some(b3) = self.boost3.as_mut() {
-            b3.gov.reset();
+            let ridx = b3.ladder().rated_idx();
+            b3.gov.reset_to(ridx);
             b3.fast_tick_on = false;
             b3.inject_transition_56 = false;
         }
@@ -2519,7 +2522,8 @@ impl ClockHardware {
         transport: &mut pmu_fbq::Transport,
     ) {
         let rated = if let Some(b3) = self.boost3.as_mut() {
-            b3.gov.reset();
+            let ridx = b3.ladder().rated_idx();
+            b3.gov.reset_to(ridx);
             b3.rated_point
         } else {
             self.peak
@@ -2539,6 +2543,7 @@ impl ClockHardware {
         let rom = self.rom.as_ref().ok_or(INVALID_STATE)?.bytes();
         let fll = self.fll.bytes();
         let initial_peak = self.peak;
+        let cur_gpc = self.current.clocks.gpc_khz;
         let Some(b3) = self.boost3.as_mut() else {
             return Ok(());
         };
@@ -2564,9 +2569,9 @@ impl ClockHardware {
         let rated_point = b3.rated_point;
         let delta = b3.cfg.factory_delta_khz;
         let ladder = unsafe { &mut *b3.ladder.ptr.as_ptr().cast::<gp10x_boost3::Boost3Ladder>() };
-        ladder
-            .populate_from_curve(rom, fll, vf_bytes, rated_point, delta, vrel)
-            .map(|_| ())
+        ladder.populate_from_curve_with_sub_rated(rom, fll, vf_bytes, rated_point, delta, vrel)?;
+        b3.gov.sync_index_for_clock(cur_gpc, ladder);
+        Ok(())
     }
 
     #[inline(never)]
@@ -2740,12 +2745,20 @@ impl ClockHardware {
                 return;
             };
             let len = b3.ladder().len();
+            let rated_idx = b3.ladder().rated_idx();
+            let floor_idx = if effective_cap_mw < cfg.rated_power_mw {
+                0
+            } else {
+                rated_idx
+            };
             let cap_idx = b3.ladder().cap_index_for_voltage(b3.vrel_uv);
-            let outcome = b3.gov.step_checked(
+            let outcome = b3.gov.step_checked_with_floor(
                 temp_c,
                 power_mw,
                 fault,
                 len,
+                rated_idx,
+                floor_idx,
                 cap_idx,
                 effective_cap_mw,
                 cfg.thermal_target_c,
